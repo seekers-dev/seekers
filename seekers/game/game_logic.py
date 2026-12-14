@@ -4,7 +4,7 @@ import typing
 
 from .vector import *
 from ..graphics import draw
-from . import physical, player, seeker, camp, goal, world
+from . import batch, physical, player, seeker, camp, goal, world
 
 __all__ = [
     "tick",
@@ -16,9 +16,33 @@ def tick(
     camps: list[camp.Camp],
     goals: list[goal.Goal],
     animations: list[draw.Animation],
-    world_: world.World
+    world_: world.World,
+    backend: str | None = None
 ):
     seekers = [s for p in players for s in p.seekers.values()]
+
+    if backend is None:
+        backend = batch.get_backend()
+
+    if backend == "numpy" and batch.step(seekers, goals, world_):
+        pass
+    else:
+        _scalar_step(seekers, goals, world_)
+
+    # handle goals and scoring (vectorised containment test)
+    for goal_index, camp_ in batch.score_goals(goals, camps):
+        goal_scored(camp_.owner, goal_index, goals, animations, world_)
+
+    # advance animations
+    for i, animation in enumerate(animations):
+        animation.age += 1
+
+        if animation.age >= animation.duration:
+            animations.pop(i)
+
+
+def _scalar_step(seekers: list[seeker.Seeker], goals: list[goal.Goal], world_: world.World):
+    """Reference implementation of the physics step, used for comparison/debugging."""
     # move and recover seekers
     for s in seekers:
         s.move(world_)
@@ -53,20 +77,6 @@ def tick(
 
             j += 1
 
-    # handle goals and scoring
-    for i, g in enumerate(goals):
-        for camp_ in camps:
-            if g.camp_tick(camp_):
-                goal_scored(camp_.owner, i, goals, animations, world_)
-                break
-
-    # advance animations
-    for i, animation in enumerate(animations):
-        animation.age += 1
-
-        if animation.age >= animation.duration:
-            animations.pop(i)
-
 
 def goal_scored(
     player_: player.Player,
@@ -79,7 +89,7 @@ def goal_scored(
 
     goal_ = goals[goal_index]
 
-    animations.append(draw.ScoreAnimation(goal_.position, player_.color, goal_.radius))
+    animations.append(draw.ScoreAnimation(goal_.position.copy(), player_.color, goal_.radius))
 
     goal_.position = world_.random_position()
     goal_.owner = None

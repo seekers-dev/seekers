@@ -1,0 +1,393 @@
+"""Tests for the NumPy physics backend.
+
+These tests deliberately do not need pygame rendering; they instantiate the game
+objects directly.
+"""
+import copy
+import random
+import unittest
+from unittest import mock
+
+try:
+    import numpy as np
+except ImportError:  # the backend must also work without NumPy
+    np = None
+
+from seekers.game import batch, game_logic, goal, player, seeker, world
+from seekers.game.config import Config
+from seekers.game.vector import Vector, VectorView
+
+
+def make_config(**overrides) -> Config:
+    values = dict(
+        global_wait_for_players=False,
+        global_enable_rendering=False,
+        global_playtime=0,
+        global_seed=1,
+        global_fps=40,
+        global_speed=1,
+        global_players=2,
+        global_seekers=4,
+        global_goals=8,
+        global_color_threshold=0.1,
+        map_width=768,
+        map_height=768,
+        camp_width=65,
+        camp_height=65,
+        seeker_thrust=0.1,
+        seeker_magnet_slowdown=0.2,
+        seeker_disabled_time=250,
+        seeker_radius=10,
+        seeker_mass=1.0,
+        seeker_friction=0.02,
+        goal_scoring_time=100,
+        goal_radius=6,
+        goal_mass=0.5,
+        goal_thrust=0.1,
+        goal_friction=0.02,
+    )
+    values.update(overrides)
+    return Config(**values)
+
+
+def make_state(seed: int = 42, players: int = 2, seekers_per_player: int = 4, goals: int = 8):
+    random.seed(seed)
+    config = make_config()
+
+    world_ = world.World(config.map_width, config.map_height)
+
+    player_list = []
+    for player_index in range(players):
+        player_ = player.Player(
+            id=f"Player{player_index}", name=f"player{player_index}", score=0, seekers={}
+        )
+        player_.seekers = {
+            f"Seeker{player_index}_{i}": seeker.Seeker.from_config(
+                player_, f"Seeker{player_index}_{i}", world_.random_position(), config
+            )
+            for i in range(seekers_per_player)
+        }
+        player_list.append(player_)
+
+    for player_ in player_list:
+        for s in player_.seekers.values():
+            s.target = world_.random_position()
+            s.velocity = Vector(random.uniform(-0.05, 0.05), random.uniform(-0.05, 0.05))
+            s.magnet.strength = random.choice([0, 0, 1, -8])
+            s.disabled_counter = random.choice([0, 0, 30])
+
+    goal_list = [goal.Goal.from_config(f"Goal{i}", world_.random_position(), config) for i in range(goals)]
+    camps = world_.generate_camps(player_list, config)
+
+    return player_list, camps, goal_list, world_
+
+
+def snapshot(player_list, goal_list):
+    seekers = [s for p in player_list for s in p.seekers.values()]
+    return (
+        np.array([[s.position.x, s.position.y, s.velocity.x, s.velocity.y] for s in seekers]),
+        np.array([[g.position.x, g.position.y, g.velocity.x, g.velocity.y] for g in goal_list]),
+        np.array([[c.position.x, c.position.y] for c in camps_of(player_list)]),
+        np.array([p.score for p in player_list]),
+    )
+
+
+def camps_of(player_list):
+    return [p.camp for p in player_list]
+
+
+@unittest.skipIf(np is None, "NumPy is not installed; the scalar backend is used")
+class TestVectorisedPhysics(unittest.TestCase):
+    def test_matches_scalar_reference(self):
+        """Both backends must stay within floating point noise of each other."""
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                player_list, camps, goal_list, world_ = make_state(seed=seed)
+                reference = copy.deepcopy((player_list, camps, goal_list))
+
+                for _ in range(250):
+                    game_logic.tick(player_list, camps, goal_list, [], world_, backend="numpy")
+
+                ref_players, ref_camps, ref_goals = reference
+                for _ in range(250):
+                    game_logic.tick(ref_players, ref_camps, ref_goals, [], world_, backend="python")
+
+                rapid = snapshot(player_list, goal_list)
+                slow = snapshot(ref_players, ref_goals)
+
+                np.testing.assert_allclose(rapid[0], slow[0], rtol=1e-9, atol=1e-9)
+                np.testing.assert_allclose(rapid[1], slow[1], rtol=1e-9, atol=1e-9)
+                np.testing.assert_array_equal(rapid[3], slow[3])
+
+    def test_grid_game_matches_brute_force(self):
+        """Above BRUTE_FORCE_LIMIT the grid must reproduce brute force bit for bit."""
+        player_list, camps, goal_list, world_ = make_state(
+            seed=11, players=6, seekers_per_player=9, goals=40
+        )
+        reference = copy.deepcopy((player_list, camps, goal_list))
+        ref_players, ref_camps, ref_goals = reference
+        random_state = random.getstate()
+
+        for _ in range(250):
+            game_logic.tick(player_list, camps, goal_list, [], world_, backend="numpy")
+
+        # Goal resets draw from the global RNG; replay the same sequence so the
+        # two runs only differ in the broad phase that resolves collisions.
+        random.setstate(random_state)
+        old_limit = batch.BRUTE_FORCE_LIMIT
+        batch.BRUTE_FORCE_LIMIT = 10 ** 9
+        try:
+            for _ in range(250):
+                game_logic.tick(ref_players, ref_camps, ref_goals, [], world_, backend="numpy")
+        finally:
+            batch.BRUTE_FORCE_LIMIT = old_limit
+
+        rapid = snapshot(player_list, goal_list)
+        slow = snapshot(ref_players, ref_goals)
+        for left, right in zip(rapid, slow):
+            np.testing.assert_array_equal(left, right)
+
+    def test_deterministic(self):
+        """The same seed must produce bit identical results."""
+        results = []
+        for _ in range(2):
+            player_list, camps, goal_list, world_ = make_state(seed=5)
+            for _ in range(150):
+                game_logic.tick(player_list, camps, goal_list, [], world_, backend="numpy")
+            results.append(snapshot(player_list, goal_list))
+
+        for left, right in zip(*results):
+            np.testing.assert_array_equal(left, right)
+
+    def test_wrap_matches_torus_difference(self):
+        world_ = world.World(768, 512)
+        rng = np.random.default_rng(0)
+
+        for size in (world_.width, world_.height):
+            delta = rng.uniform(-2 * size, 2 * size, 1000)
+            expected = np.array([
+                ((d + size / 2) % size) - size / 2 for d in delta.tolist()
+            ])
+            np.testing.assert_allclose(batch._wrap(delta, size), expected, atol=1e-9)
+
+    def test_grid_broad_phase_is_superset_of_brute_force(self):
+        """The grid must find every pair that is closer than the contact distance."""
+        rng = np.random.default_rng(1)
+        world_ = world.World(768, 768)
+
+        for n in (2, 17, 100, 300):
+            with self.subTest(n=n):
+                px = rng.uniform(0, world_.width, n)
+                py = rng.uniform(0, world_.height, n)
+                radii = rng.uniform(4, 12, n)
+
+                cell = 2.0 * float(radii.max()) * (1.0 + batch._COLLISION_SLACK)
+                grid_i, grid_j = batch._spatial_hash_pairs(px, py, cell, world_.width, world_.height)
+
+                grid_pairs = set(zip(grid_i.tolist(), grid_j.tolist()))
+                self.assertEqual(len(grid_pairs), len(grid_i), "grid returned duplicate pairs")
+                self.assertTrue(all(i < j for i, j in grid_pairs))
+
+                brute_i, brute_j = np.triu_indices(n, k=1)
+                dx = batch._wrap(px[brute_j] - px[brute_i], world_.width)
+                dy = batch._wrap(py[brute_j] - py[brute_i], world_.height)
+                touching = dx * dx + dy * dy < (radii[brute_i] + radii[brute_j]) ** 2
+
+                missing = set(zip(brute_i[touching].tolist(), brute_j[touching].tolist())) - grid_pairs
+                self.assertEqual(missing, set(), "grid missed overlapping pairs")
+
+    def test_grid_close_pairs_match_brute_force(self):
+        """The grid must return exactly the brute force pair sequence.
+
+        The collision response is order dependent, so not only the set of pairs
+        but also their ``(i, j)`` order has to match the scalar loop.
+        """
+        rng = np.random.default_rng(2)
+        world_ = world.World(768, 768)
+
+        for n in (2, 17, 65, 100, 300):
+            with self.subTest(n=n):
+                px = rng.uniform(0, world_.width, n)
+                py = rng.uniform(0, world_.height, n)
+                radii = rng.uniform(4, 12, n)
+
+                old_limit = batch.BRUTE_FORCE_LIMIT
+                try:
+                    batch.BRUTE_FORCE_LIMIT = 10 ** 9
+                    brute_i, brute_j = batch._close_pairs(
+                        px, py, radii, world_.width, world_.height)
+
+                    batch.BRUTE_FORCE_LIMIT = 0
+                    grid_i, grid_j = batch._close_pairs(
+                        px, py, radii, world_.width, world_.height)
+                finally:
+                    batch.BRUTE_FORCE_LIMIT = old_limit
+
+                np.testing.assert_array_equal(grid_i, brute_i)
+                np.testing.assert_array_equal(grid_j, brute_j)
+
+    def test_score_goals_matches_scalar(self):
+        """Vectorised camp containment must behave like the nested loop."""
+        player_list, camps, goal_list, world_ = make_state(seed=9)
+
+        # put a goal into every camp and one goal just outside of all camps
+        for i, camp_ in enumerate(camps):
+            goal_list[i].position = camp_.position.copy()
+            goal_list[i].time_owned = 50
+            goal_list[i].owner = camp_.owner
+
+        other = copy.deepcopy((player_list, camps, goal_list))
+        other_players, other_camps, other_goals = other
+
+        for _ in range(60):
+            for goal_index, camp_ in batch.score_goals(goal_list, camps):
+                game_logic.goal_scored(camp_.owner, goal_index, goal_list, [], world_)
+
+            for i, g in enumerate(other_goals):
+                for camp_ in other_camps:
+                    if g.camp_tick(camp_):
+                        game_logic.goal_scored(camp_.owner, i, other_goals, [], world_)
+                        break
+
+        self.assertEqual([g.time_owned for g in goal_list], [g.time_owned for g in other_goals])
+        self.assertEqual([g.owner for g in goal_list], [g.owner for g in other_goals])
+        self.assertEqual([p.score for p in player_list], [p.score for p in other_players])
+
+    def test_backend_switch(self):
+        for backend in ("numpy", "python"):
+            batch.set_backend(backend)
+            self.assertEqual(batch.get_backend(), backend)
+
+        with self.assertRaises(ValueError):
+            batch.set_backend("does-not-exist")
+
+        batch.set_backend("numpy")
+
+
+@unittest.skipIf(np is None, "NumPy is not installed; vector views are unavailable")
+class TestVectorViews(unittest.TestCase):
+    """The vector attributes of simulation objects are live views into arrays."""
+
+    def test_view_read_write(self):
+        storage = np.zeros((3, 2))
+        view = VectorView(memoryview(storage), 1)
+
+        self.assertIsInstance(view, Vector)
+        view.x = 3.5
+        view.y = -2.0
+        self.assertEqual(storage[1].tolist(), [3.5, -2.0])
+
+        storage[1, 0] = 7.25
+        self.assertEqual(view.x, 7.25)
+
+        other = Vector(1.0, 2.0)
+        view.assign(other)
+        self.assertEqual(storage[1].tolist(), [1.0, 2.0])
+
+    def test_view_arithmetic_detaches(self):
+        storage = np.zeros((2, 2))
+        view = VectorView(memoryview(storage), 0)
+        view.x, view.y = 3.0, 4.0
+
+        added = view + Vector(1.0, 1.0)
+        self.assertIs(type(added), Vector)
+        self.assertEqual((added.x, added.y), (4.0, 5.0))
+
+        copied = view.copy()
+        self.assertIs(type(copied), Vector)
+        copied.x = 99.0
+        self.assertEqual(view.x, 3.0)
+
+        deep = copy.deepcopy(view)
+        self.assertIs(type(deep), Vector)
+        self.assertEqual((deep.x, deep.y), (3.0, 4.0))
+
+    def test_external_changes_are_used_by_next_tick(self):
+        player_list, camps, goal_list, world_ = make_state(
+            seed=3, players=1, seekers_per_player=1, goals=0
+        )
+        seeker_ = next(iter(player_list[0].seekers.values()))
+
+        game_logic.tick(player_list, camps, goal_list, [], world_)
+        view = seeker_.position
+        self.assertIsInstance(view, VectorView)
+
+        seeker_.position = Vector(400.0, 400.0)
+        seeker_.velocity = Vector(1.0, 0.0)
+        seeker_.target = Vector(400.5, 400.0)
+        seeker_.disabled_counter = 0
+
+        # assignment must write through the view, not replace it
+        self.assertIs(seeker_.position, view)
+        self.assertEqual((view.x, view.y), (400.0, 400.0))
+
+        game_logic.tick(player_list, camps, goal_list, [], world_)
+
+        # friction: 1.0 * (1 - 0.02) = 0.98, thrust 0.1 => 401.08
+        self.assertAlmostEqual(seeker_.position.x, 401.08, places=9)
+        self.assertAlmostEqual(seeker_.position.y, 400.0, places=9)
+        self.assertIs(seeker_.position, view)
+
+    def test_ai_copy_is_independent(self):
+        player_list, camps, goal_list, world_ = make_state(seed=4)
+        game_logic.tick(player_list, camps, goal_list, [], world_)
+
+        seeker_ = next(iter(player_list[0].seekers.values()))
+        clone = copy.deepcopy(seeker_)
+
+        self.assertIs(type(clone.position), Vector)
+        clone.position.x = 12345.0
+        clone.target.y = -1.0
+
+        self.assertNotEqual(seeker_.position.x, 12345.0)
+        self.assertNotEqual(seeker_.target.y, -1.0)
+
+    def test_mixed_backends_are_consistent(self):
+        player_list, camps, goal_list, world_ = make_state(seed=6)
+        reference = copy.deepcopy((player_list, camps, goal_list))
+
+        for tick in range(200):
+            backend = "numpy" if tick % 3 else "python"
+            game_logic.tick(player_list, camps, goal_list, [], world_, backend=backend)
+
+        ref_players, ref_camps, ref_goals = reference
+        for _ in range(200):
+            game_logic.tick(ref_players, ref_camps, ref_goals, [], world_, backend="numpy")
+
+        rapid = snapshot(player_list, goal_list)
+        slow = snapshot(ref_players, ref_goals)
+        np.testing.assert_allclose(rapid[0], slow[0], rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(rapid[1], slow[1], rtol=1e-9, atol=1e-9)
+
+
+class TestNumpyOptional(unittest.TestCase):
+    """Without NumPy the module must fall back to the scalar implementation."""
+
+    def test_scalar_fallback_without_numpy(self):
+        player_list, camps, goal_list, world_ = make_state(
+            seed=14, players=2, seekers_per_player=2, goals=2
+        )
+        seekers = [s for p in player_list for s in p.seekers.values()]
+
+        old_backend = batch.get_backend()
+        try:
+            with mock.patch.object(batch, "np", None):
+                self.assertFalse(batch.step(seekers, goal_list, world_))
+
+                with self.assertRaises(ValueError):
+                    batch.set_backend("numpy")
+
+                batch.set_backend("python")
+
+                goal_list[0].position = camps[0].position.copy()
+                goal_list[0].owner = camps[0].owner
+                goal_list[0].time_owned = goal_list[0].scoring_time
+                scored = batch.score_goals(goal_list, camps)
+                self.assertIn((0, camps[0]), scored)
+                self.assertEqual(goal_list[0].time_owned, goal_list[0].scoring_time + 1)
+        finally:
+            batch.set_backend(old_backend)
+
+
+if __name__ == "__main__":
+    unittest.main()

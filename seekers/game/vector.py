@@ -6,6 +6,7 @@ import typing
 
 __all__ = [
     "Vector",
+    "VectorView",
 ]
 
 
@@ -103,3 +104,63 @@ class Vector:
 
     def __format__(self, format_spec):
         return f"Vector({self.x:{format_spec}}, {self.y:{format_spec}})"
+
+
+class VectorView(Vector):
+    """A :class:`Vector` whose x/y values live in a NumPy array.
+
+    The physics backend of the game stores positions, velocities, accelerations
+    and targets in contiguous arrays and exposes them to the rest of the code
+    through these views.  Reading or writing ``position.x`` therefore always
+    touches the authoritative simulation state - there is no second copy that
+    could go out of sync, and arbitrary code may freely inspect or modify the
+    vectors.
+
+    The backing object is a writable two dimensional ``memoryview`` (shape
+    ``(n, 2)``); ``index`` selects the row.  Arithmetic and :meth:`copy` return
+    ordinary, detached :class:`Vector` instances.
+    """
+
+    __slots__ = ("_memory", "_index")
+
+    def __init__(self, memory, index: int):
+        # intentionally does not call Vector.__init__: x/y are properties
+        self._memory = memory
+        self._index = index
+
+    @property
+    def x(self) -> float:
+        return self._memory[self._index, 0]
+
+    @x.setter
+    def x(self, value: float):
+        self._memory[self._index, 0] = value
+
+    @property
+    def y(self) -> float:
+        return self._memory[self._index, 1]
+
+    @y.setter
+    def y(self, value: float):
+        self._memory[self._index, 1] = value
+
+    def assign(self, other):
+        """Copy the components of *other* into the backing array."""
+        index = self._index
+        memory = self._memory
+        memory[index, 0] = other.x
+        memory[index, 1] = other.y
+
+    def copy(self) -> Vector:
+        index = self._index
+        memory = self._memory
+        return Vector(memory[index, 0], memory[index, 1])
+
+    def __copy__(self) -> Vector:
+        return self.copy()
+
+    def __deepcopy__(self, memo) -> Vector:
+        return self.copy()
+
+    def __reduce__(self):
+        return Vector, (self.x, self.y)
