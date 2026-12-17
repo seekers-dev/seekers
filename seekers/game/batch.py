@@ -60,7 +60,6 @@ their order, and ``Seeker.collision``'s magnet semantics stay untouched.
 
 from __future__ import annotations
 
-import dataclasses
 import heapq
 import math
 import os
@@ -133,49 +132,31 @@ def get_backend() -> str:
     return _backend
 
 
-@dataclasses.dataclass
+#: Reentrant lock guarding the live physics state.  It lives outside _State so
+#: that replacing the state (new game, resized world, ...) keeps the same lock,
+#: and so that existing VectorViews stay synchronised with physics_lock().
+_lock = threading.RLock()
+
+
 class _State:
     """Persistent SoA state of one running game."""
 
-    seekers: list[seeker.Seeker] | None = None
-    goals: list[goal.Goal] | None = None
-    bodies: list[physical.Physical] | None = None
-    width: float = 0.0
-    height: float = 0.0
-    pos: np.ndarray | None = None
-    vel: np.ndarray | None = None
-    acc: np.ndarray | None = None
-    target: np.ndarray | None = None
-    strength: np.ndarray | None = None
-    counters: np.ndarray | None = None
-    lock: typing.Any = dataclasses.field(default_factory=threading.RLock)
+    seekers: list[seeker.Seeker]
+    goals: list[goal.Goal]
+    bodies: list[physical.Physical]
+    width: float
+    height: float
+    pos: np.ndarray
+    vel: np.ndarray
+    acc: np.ndarray
+    target: np.ndarray
+    strength: np.ndarray
+    counters: np.ndarray
 
-    def ensure(
+    def __init__(
         self,
-        seekers: list[seeker.Seeker],
-        world_: world.World,
-        goals: list[goal.Goal] | None = None,
-    ) -> None:
-        """Reuse the current state if it still matches, otherwise rebuild it.
-
-        ``goals=None`` means the goal list is not compared (and therefore kept
-        intact when only the seekers are integrated), unless a rebuild is
-        needed, in which case the state is rebuilt without goals.
-        """
-        if (
-            self.seekers == seekers
-            and self.width == world_.width
-            and self.height == world_.height
-            and (goals is None or self.goals == goals)
-        ):
-            return
-
-        self._build(seekers, [] if goals is None else goals, world_)
-
-    def _build(
-        self,
-        seekers: list[seeker.Seeker],
-        goals: list[goal.Goal],
+        seekers: typing.Sequence[seeker.Seeker],
+        goals: typing.Sequence[goal.Goal],
         world_: world.World,
     ) -> None:
         seekers = list(seekers)
@@ -212,16 +193,15 @@ class _State:
         acc_memory = memoryview(acc)
         target_memory = memoryview(target)
 
-        lock = self.lock
         for i, body in enumerate(bodies):
             body._bind_vectors(
-                VectorView(pos_memory, i, lock=lock),
-                VectorView(vel_memory, i, lock=lock),
-                VectorView(acc_memory, i, lock=lock),
+                VectorView(pos_memory, i, lock=_lock),
+                VectorView(vel_memory, i, lock=_lock),
+                VectorView(acc_memory, i, lock=_lock),
             )
 
         for i, seeker_ in enumerate(seekers):
-            seeker_._bind_target(VectorView(target_memory, i, lock=lock))
+            seeker_._bind_target(VectorView(target_memory, i, lock=_lock))
 
         self.seekers = seekers
         self.goals = goals
@@ -236,12 +216,12 @@ class _State:
         self.counters = np.empty(number_seekers, dtype=np.float64)
 
 
-_state = _State()
+_state: _State | None = None
 
 
 def physics_lock() -> typing.Any:
     """Return the reentrant lock guarding the live physics state."""
-    return _state.lock
+    return _lock
 
 
 def _positions(
@@ -294,9 +274,25 @@ def _ensure(
     goals: list[goal.Goal] | None,
     world_: world.World,
 ) -> _State:
+    """Reuse the persistent state if it matches, otherwise replace it.
+
+    ``goals=None`` means the goal list is not compared (and therefore kept
+    intact when only the seekers are integrated), unless a rebuild is needed,
+    in which case the state is rebuilt without goals.
+    """
+    global _state
     state = _state
-    state.ensure(seekers, world_, goals)
-    return state
+    if (
+        state is not None
+        and state.seekers == seekers
+        and state.width == world_.width
+        and state.height == world_.height
+        and (goals is None or state.goals == goals)
+    ):
+        return state
+
+    _state = _State(seekers, [] if goals is None else goals, world_)
+    return _state
 
 
 def _prepare(state: _State) -> None:
@@ -785,8 +781,8 @@ def resolve_collisions(
 
         state = _state
         if (
-            state.bodies == bodies
-            and state.pos is not None
+            state is not None
+            and state.bodies == bodies
             and state.width == world_.width
             and state.height == world_.height
         ):
@@ -822,7 +818,7 @@ def score_goals(
 
     with physics_lock():
         state = _state
-        if state.goals is not None and state.goals == goals:
+        if state is not None and state.goals == goals:
             number_seekers = len(state.seekers)
             gx = state.pos[number_seekers:, 0]
             gy = state.pos[number_seekers:, 1]

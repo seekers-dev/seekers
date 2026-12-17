@@ -681,6 +681,27 @@ class TestVectorViews(unittest.TestCase):
         self.assertIs(seeker_.velocity._lock, lock)
         self.assertIs(seeker_.acceleration._lock, lock)
         self.assertIs(seeker_.target._lock, lock)
+        self.assertIs(batch.physics_lock(), lock)
+
+    def test_rebuilt_state_keeps_global_lock(self):
+        player_list, camps, goal_list, world_ = make_state(
+            seed=5, players=1, seekers_per_player=1, goals=0
+        )
+        seeker_ = next(iter(player_list[0].seekers.values()))
+        lock = batch.physics_lock()
+
+        first_state = batch._ensure([seeker_], [], world_)
+        self.assertIs(seeker_.position._lock, lock)
+
+        resized_world = world.World(world_.width + 10, world_.height)
+        second_state = batch._ensure([seeker_], [], resized_world)
+
+        self.assertIsNot(first_state, second_state)
+        self.assertIs(batch.physics_lock(), lock)
+        self.assertIs(seeker_.position._lock, lock)
+        self.assertIs(seeker_.velocity._lock, lock)
+        self.assertIs(seeker_.acceleration._lock, lock)
+        self.assertIs(seeker_.target._lock, lock)
 
     def test_external_changes_are_used_by_next_tick(self):
         player_list, camps, goal_list, world_ = make_state(
