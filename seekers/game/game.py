@@ -12,7 +12,7 @@ import pygame
 import seekers.ids as ids
 from .config import *
 from ..graphics import colors, draw, headless_graphics
-from . import game_logic, player, seeker, goal, world
+from . import batch, game_logic, player, seeker, goal, world
 
 __all__ = [
     "SeekersGame",
@@ -38,6 +38,8 @@ class SeekersGame:
         self.debug = debug
         self.do_print_scores = print_scores
         self.dont_kill = dont_kill
+
+        self._configure_physics_backend()
 
         self.players = self.load_local_players(local_ai_locations)
         if self.players and not config.global_wait_for_players:
@@ -67,6 +69,23 @@ class SeekersGame:
 
         self.clock = None
         self.ticks = 0
+
+    def _configure_physics_backend(self) -> None:
+        """Apply the backend from config.ini unless SEEKERS_PHYSICS overrides it."""
+        if os.environ.get("SEEKERS_PHYSICS", "").strip():
+            return
+
+        backend = self.config.global_physics_backend or "numpy"
+        try:
+            batch.set_backend(backend)
+        except ValueError:
+            if backend.strip().lower() == "numpy" and batch.np is None:
+                self._logger.warning(
+                    "NumPy is not installed; falling back to the python physics backend."
+                )
+                batch.set_backend("python")
+            else:
+                raise
 
     def start(self):
         """Start the game. Run the mainloop and block until the game is over."""
