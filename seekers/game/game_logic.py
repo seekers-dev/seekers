@@ -29,8 +29,8 @@ def tick(
     else:
         _scalar_step(seekers, goals, world_)
 
-    # handle goals and scoring (vectorised containment test)
-    for goal_index, camp_ in batch.score_goals(goals, camps):
+    # handle goals and scoring
+    for goal_index, camp_ in batch.score_goals(goals, camps, backend=backend):
         goal_scored(camp_.owner, goal_index, goals, animations, world_)
 
     # advance animations

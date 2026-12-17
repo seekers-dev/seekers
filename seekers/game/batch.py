@@ -615,16 +615,21 @@ def resolve_collisions(bodies: typing.Sequence, world_) -> None:
     _detect_and_resolve(px, py, radii, bodies, world_)
 
 
-def score_goals(goals, camps) -> list[tuple[int, typing.Any]]:
-    """Vectorised version of the camp containment loop in ``game_logic.tick``.
+def score_goals(goals, camps, backend: str | None = None) -> list[tuple[int, typing.Any]]:
+    """Score goals using the selected physics backend.
 
-    Updates owners/scoring counters in place and returns ``(goal_index, camp)``
-    pairs for the goals that reached their scoring time during this tick.
+    The NumPy backend uses a vectorised camp containment test; the Python
+    backend runs the original scalar loop.  Updates owners/scoring counters in
+    place and returns ``(goal_index, camp)`` pairs for the goals that reached
+    their scoring time during this tick.
     """
     if not goals or not camps:
         return []
 
-    if np is None:
+    if backend is None:
+        backend = get_backend()
+
+    if backend != "numpy" or np is None:
         return _score_goals_scalar(goals, camps)
 
     state = _state
@@ -672,14 +677,11 @@ def score_goals(goals, camps) -> list[tuple[int, typing.Any]]:
 
 
 def _score_goals_scalar(goals, camps) -> list[tuple[int, typing.Any]]:
-    """NumPy-free fallback for :func:`score_goals`."""
+    """Scalar fallback matching the original camp scoring loop."""
     scored = []
 
     for goal_index, goal_ in enumerate(goals):
         for camp_ in camps:
-            if not camp_.contains(goal_.position):
-                continue
-
             if goal_.camp_tick(camp_):
                 scored.append((goal_index, camp_))
                 break
