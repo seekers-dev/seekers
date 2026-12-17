@@ -300,6 +300,26 @@ class TestVectorisedPhysics(unittest.TestCase):
         self.assertEqual(scored, [(0, camps[0])])
         self.assertEqual(goal_.time_owned, goal_.scoring_time)
 
+    def test_score_goals_numpy_backend_matches_original_loop(self):
+        """The numpy backend must also score an expired goal outside all camps."""
+        player_list, camps, goal_list, world_ = make_state(seed=13)
+        goal_ = goal_list[0]
+        goal_.position = Vector(-1000.0, -1000.0)
+        for camp_ in camps:
+            self.assertFalse(camp_.contains(goal_.position))
+        goal_.owner = camps[1].owner
+        goal_.time_owned = goal_.scoring_time
+
+        old_backend = batch.get_backend()
+        try:
+            batch.set_backend("numpy")
+            scored = batch.score_goals(goal_list, camps)
+        finally:
+            batch.set_backend(old_backend)
+
+        self.assertEqual(scored, [(0, camps[0])])
+        self.assertEqual(goal_.time_owned, goal_.scoring_time)
+
     def test_backend_switch(self):
         for backend in ("numpy", "python"):
             batch.set_backend(backend)

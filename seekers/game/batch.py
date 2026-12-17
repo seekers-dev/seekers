@@ -753,10 +753,21 @@ def score_goals(goals, camps, backend: str | None = None) -> list[tuple[int, typ
 
     scored = []
     for goal_index in range(len(goals)):
-        if not contains_any[goal_index]:
+        goal = goals[goal_index]
+
+        # A goal that is already at or past its scoring time scores on the
+        # first non-containing camp too, because camp_tick() checks the counter
+        # even outside the camp.  Keep those goals on the exact scalar loop so
+        # the early-exit/order semantics match the Python backend.
+        if goal.time_owned >= goal.scoring_time:
+            for camp_ in camps:
+                if goal.camp_tick(camp_):
+                    scored.append((goal_index, camp_))
+                    break
             continue
 
-        goal = goals[goal_index]
+        if not contains_any[goal_index]:
+            continue
 
         if overlapping[goal_index]:
             # camps should not overlap (see World.generate_camps); be safe and
