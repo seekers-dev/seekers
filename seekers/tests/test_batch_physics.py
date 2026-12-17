@@ -579,7 +579,7 @@ class TestVectorViews(unittest.TestCase):
         )
         seeker_ = next(iter(player_list[0].seekers.values()))
 
-        game_logic.tick(player_list, camps, goal_list, [], world_)
+        game_logic.tick(player_list, camps, goal_list, [], world_, backend="numpy")
         view = seeker_.position
         self.assertIsInstance(view, VectorView)
 
@@ -592,7 +592,7 @@ class TestVectorViews(unittest.TestCase):
         self.assertIs(seeker_.position, view)
         self.assertEqual((view.x, view.y), (400.0, 400.0))
 
-        game_logic.tick(player_list, camps, goal_list, [], world_)
+        game_logic.tick(player_list, camps, goal_list, [], world_, backend="numpy")
 
         # friction: 1.0 * (1 - 0.02) = 0.98, thrust 0.1 => 401.08
         self.assertAlmostEqual(seeker_.position.x, 401.08, places=9)
@@ -601,7 +601,7 @@ class TestVectorViews(unittest.TestCase):
 
     def test_ai_copy_is_independent(self):
         player_list, camps, goal_list, world_ = make_state(seed=4)
-        game_logic.tick(player_list, camps, goal_list, [], world_)
+        game_logic.tick(player_list, camps, goal_list, [], world_, backend="numpy")
 
         seeker_ = next(iter(player_list[0].seekers.values()))
         clone = copy.deepcopy(seeker_)
