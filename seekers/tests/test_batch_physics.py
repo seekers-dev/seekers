@@ -664,6 +664,19 @@ class TestDisabledCounter(unittest.TestCase):
                     rtol=0.0, atol=0.0, equal_nan=True,
                 )
 
+    def test_integer_counter_stays_int_after_tick(self):
+        """gRPC uint64 and AI code rely on integer counters staying int."""
+        players, camps, goals, world_, seeker_ = self._make_counter_game(2)
+
+        game_logic.tick(players, camps, goals, [], world_, backend="numpy")
+
+        self.assertIs(type(seeker_.disabled_counter), int)
+        self.assertEqual(seeker_.disabled_counter, 1)
+
+        game_logic.tick(players, camps, goals, [], world_, backend="numpy")
+        self.assertIs(type(seeker_.disabled_counter), int)
+        self.assertEqual(seeker_.disabled_counter, 0)
+
     def test_fractional_counter_is_decremented_exactly(self):
         """1.5 must become 0.5, not be truncated to 1 and decremented to 0."""
         players, camps, goals, world_, seeker_ = self._make_counter_game(1.5)

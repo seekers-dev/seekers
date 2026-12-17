@@ -316,7 +316,9 @@ def _integrate_seekers(state: _State, world_) -> None:
     # disabled seekers recover one counter step per tick
     counters -= disabled
     for seeker_, counter in zip(state.seekers, counters.tolist()):
-        seeker_.disabled_counter = counter
+        # Keep integer counters as int (protobuf uint64 and AI code expect it),
+        # while fractional and non-finite values stay float.
+        seeker_.disabled_counter = int(counter) if counter.is_integer() else counter
 
 
 def _integrate_goals(state: _State, world_) -> None:
