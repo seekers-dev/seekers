@@ -41,6 +41,31 @@ def tick(
             animations.pop(i)
 
 
+def _scalar_collisions(physicals: list[physical.Physical], world_: world.World):
+    """Reference collision loop: every pair is tested exactly once, in order.
+
+    This is the behaviour the vectorised backend has to reproduce.  The test
+    of the pair uses the positions the bodies have *at that moment*, so a
+    correction can bring a later pair into contact.
+    """
+    for i, phys1 in enumerate(physicals):
+        j = i + 1
+        while j < len(physicals):
+            phys2 = physicals[j]
+
+            d = world_.torus_difference(phys2.position, phys1.position).squared_length()
+
+            min_dist = phys1.radius + phys2.radius
+
+            if d < min_dist ** 2:
+                if isinstance(phys1, seeker.Seeker) and isinstance(phys2, seeker.Seeker):
+                    seeker.Seeker.collision(phys1, phys2, world_)
+                else:
+                    physical.Physical.collision(phys1, phys2, world_)
+
+            j += 1
+
+
 def _scalar_step(seekers: list[seeker.Seeker], goals: list[goal.Goal], world_: world.World):
     """Reference implementation of the physics step, used for comparison/debugging."""
     # move and recover seekers
@@ -59,23 +84,7 @@ def _scalar_step(seekers: list[seeker.Seeker], goals: list[goal.Goal], world_: w
 
     # handle collisions
     # noinspection PyTypeChecker
-    physicals = seekers + goals
-    for i, phys1 in enumerate(physicals):
-        j = i + 1
-        while j < len(physicals):
-            phys2 = physicals[j]
-
-            d = world_.torus_difference(phys2.position, phys1.position).squared_length()
-
-            min_dist = phys1.radius + phys2.radius
-
-            if d < min_dist ** 2:
-                if isinstance(phys1, seeker.Seeker) and isinstance(phys2, seeker.Seeker):
-                    seeker.Seeker.collision(phys1, phys2, world_)
-                else:
-                    physical.Physical.collision(phys1, phys2, world_)
-
-            j += 1
+    _scalar_collisions(seekers + goals, world_)
 
 
 def goal_scored(

@@ -13,7 +13,7 @@ try:
 except ImportError:  # the backend must also work without NumPy
     np = None
 
-from seekers.game import batch, game_logic, goal, player, seeker, world
+from seekers.game import batch, game_logic, goal, physical, player, seeker, world
 from seekers.game.config import Config
 from seekers.game.vector import Vector, VectorView
 
@@ -50,9 +50,10 @@ def make_config(**overrides) -> Config:
     return Config(**values)
 
 
-def make_state(seed: int = 42, players: int = 2, seekers_per_player: int = 4, goals: int = 8):
+def make_state(seed: int = 42, players: int = 2, seekers_per_player: int = 4, goals: int = 8,
+               **config_overrides):
     random.seed(seed)
-    config = make_config()
+    config = make_config(**config_overrides)
 
     world_ = world.World(config.map_width, config.map_height)
 
@@ -181,7 +182,7 @@ class TestVectorisedPhysics(unittest.TestCase):
                 py = rng.uniform(0, world_.height, n)
                 radii = rng.uniform(4, 12, n)
 
-                cell = 2.0 * float(radii.max()) * (1.0 + batch._COLLISION_SLACK)
+                cell = batch._grid_cell(radii)
                 grid_i, grid_j = batch._spatial_hash_pairs(px, py, cell, world_.width, world_.height)
 
                 grid_pairs = set(zip(grid_i.tolist(), grid_j.tolist()))
@@ -262,6 +263,185 @@ class TestVectorisedPhysics(unittest.TestCase):
             batch.set_backend("does-not-exist")
 
         batch.set_backend("numpy")
+
+
+def body_snapshot(bodies):
+    """Positions and velocities of arbitrary physical bodies as a float array."""
+    return np.array(
+        [[b.position.x, b.position.y, b.velocity.x, b.velocity.y] for b in bodies],
+        dtype=np.float64,
+    )
+
+
+def make_bodies(specs):
+    """Build plain :class:`Physical` bodies from ``(x, y, vx, vy, mass, radius)``."""
+    return [
+        physical.Physical(f"Body{i}", Vector(x, y), Vector(vx, vy), mass, radius, 0.02)
+        for i, (x, y, vx, vy, mass, radius) in enumerate(specs)
+    ]
+
+
+def make_seekers(specs, config):
+    """Build :class:`Seeker` bodies from ``(x, y, vx, vy, mass, radius, magnet)``."""
+    owner = player.Player(id="Owner", name="owner", score=0, seekers={})
+    bodies = []
+    for i, (x, y, vx, vy, mass, radius, magnet) in enumerate(specs):
+        seeker_ = seeker.Seeker.from_config(owner, f"Seeker{i}", Vector(x, y), config)
+        seeker_.velocity = Vector(vx, vy)
+        seeker_.mass = mass
+        seeker_.radius = radius
+        seeker_.magnet.strength = magnet
+        seeker_.disabled_counter = 0
+        bodies.append(seeker_)
+    return bodies
+
+
+def seeker_snapshot(bodies):
+    """Physics state plus the magnet/disable state changed by ``Seeker.collision``."""
+    state = body_snapshot(bodies)
+    extra = np.array(
+        [[s.magnet.strength, s.disabled_counter] for s in bodies], dtype=np.float64
+    )
+    return np.concatenate([state, extra], axis=1)
+
+
+@unittest.skipIf(np is None, "NumPy is not installed; the scalar backend is used")
+class TestCollisionStream(unittest.TestCase):
+    """The broad phase must only seed the sequential narrow phase.
+
+    The scalar reference tests every pair exactly once, in ``(i, j)`` order,
+    against the positions the bodies have at that moment.  A correction can
+    push two bodies together that were farther apart than any fixed broad
+    phase threshold, so a frozen candidate list misses those pairs.  These
+    tests compare the vectorised path with ``game_logic._scalar_collisions``
+    bit for bit.
+    """
+
+    def setUp(self):
+        self.world = world.World(768, 768)
+        self.config = make_config()
+
+    def _resolve(self, build, limit):
+        bodies = build()
+        old_limit = batch.BRUTE_FORCE_LIMIT
+        batch.BRUTE_FORCE_LIMIT = limit
+        try:
+            batch.resolve_collisions(bodies, self.world)
+        finally:
+            batch.BRUTE_FORCE_LIMIT = old_limit
+        return bodies
+
+    def _reference(self, build):
+        bodies = build()
+        game_logic._scalar_collisions(bodies, self.world)
+        return bodies
+
+    def _assert_matches_scalar(self, build, snapshot_=body_snapshot):
+        reference = snapshot_(self._reference(build))
+        # 10**9 forces the brute force broad phase, 0 forces the spatial grid
+        for limit in (10 ** 9, 0):
+            with self.subTest(limit=limit):
+                np.testing.assert_array_equal(snapshot_(self._resolve(build, limit)), reference)
+
+    def test_correction_creates_contact_beyond_broad_phase_threshold(self):
+        """A huge body pushes B far enough to reach C, which starts far away.
+
+        B and C are 113 units apart while their contact distance is 10, so no
+        broad phase that only looks at the initial positions can contain the
+        pair.  The correction of (A, B) moves B by 104 units, straight into C.
+        """
+
+        def build():
+            return make_bodies([
+                (100.0, 300.0, 0.0, 0.0, 1.0, 100.0),  # A
+                (101.0, 300.0, 0.0, 0.0, 1.0, 5.0),    # B
+                (214.0, 300.0, 0.0, 0.0, 1.0, 5.0),    # C
+            ])
+
+        self._assert_matches_scalar(build)
+
+        # the pair must have been resolved in the same tick
+        resolved = self._resolve(build, 0)
+        self.assertAlmostEqual(resolved[1].position.x, 204.0)
+        self.assertAlmostEqual(resolved[2].position.x, 215.0)
+
+    def test_dense_clusters_match_scalar_loop(self):
+        """Dense random clusters must reproduce the scalar loop bit for bit."""
+        rng = random.Random(2024)
+        centers = [
+            (0.0, 0.0),                 # partially outside the world
+            (768.0, 768.0),             # across the torus seam
+            (768.0 - 10.0, 10.0),       # both axes on the seam
+            (384.0, 384.0),             # in the middle
+        ]
+
+        for case in range(60):
+            with self.subTest(case=case):
+                count = rng.randint(3, 40)
+                center_x, center_y = rng.choice(centers)
+                spread = rng.choice([15.0, 40.0, 90.0])
+                specs = [
+                    (
+                        center_x + rng.uniform(-spread, spread),
+                        center_y + rng.uniform(-spread, spread),
+                        rng.uniform(-0.5, 0.5),
+                        rng.uniform(-0.5, 0.5),
+                        rng.uniform(0.5, 3.0),
+                        rng.uniform(4.0, 20.0),
+                    )
+                    for _ in range(count)
+                ]
+                self._assert_matches_scalar(lambda specs=specs: make_bodies(specs))
+
+    def test_dense_seekers_match_scalar_loop(self):
+        """Seeker collisions (magnet disabling) must match as well."""
+        rng = random.Random(77)
+
+        for case in range(40):
+            with self.subTest(case=case):
+                count = rng.randint(4, 30)
+                spread = rng.choice([15.0, 50.0])
+                specs = [
+                    (
+                        400.0 + rng.uniform(-spread, spread),
+                        400.0 + rng.uniform(-spread, spread),
+                        rng.uniform(-0.5, 0.5),
+                        rng.uniform(-0.5, 0.5),
+                        rng.uniform(0.5, 3.0),
+                        rng.uniform(4.0, 20.0),
+                        rng.choice([0, 0, 1, -8]),
+                    )
+                    for _ in range(count)
+                ]
+                self._assert_matches_scalar(
+                    lambda specs=specs: make_seekers(specs, self.config),
+                    snapshot_=seeker_snapshot,
+                )
+
+    def test_dense_game_matches_scalar_step(self):
+        """A crowded game must stay on the scalar trajectory over many ticks."""
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                player_list, camps, goal_list, world_ = make_state(
+                    seed=seed, players=2, seekers_per_player=20, goals=10,
+                    map_width=160, map_height=160,
+                )
+                reference = copy.deepcopy((player_list, camps, goal_list))
+                ref_players, ref_camps, ref_goals = reference
+
+                # goal resets draw from the global RNG; replay the same sequence
+                random_state = random.getstate()
+                for _ in range(120):
+                    game_logic.tick(player_list, camps, goal_list, [], world_, backend="numpy")
+
+                random.setstate(random_state)
+                for _ in range(120):
+                    game_logic.tick(ref_players, ref_camps, ref_goals, [], world_, backend="python")
+
+                rapid = snapshot(player_list, goal_list)
+                slow = snapshot(ref_players, ref_goals)
+                for left, right in zip(rapid, slow):
+                    np.testing.assert_allclose(left, right, rtol=1e-9, atol=1e-9)
 
 
 @unittest.skipIf(np is None, "NumPy is not installed; vector views are unavailable")

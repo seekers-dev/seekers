@@ -42,16 +42,22 @@ Two broad phases are available:
     cell is inspected, which turns the O(n^2) broad phase into roughly O(n).
     Used automatically above :data:`BRUTE_FORCE_LIMIT` bodies.
 
-The narrow phase (the actual, order dependent inelastic collision response) is
-still executed sequentially in the same ``(i, j)`` order as before.  The grid
-returns its candidate pairs sorted into that same order, so switching broad
-phases does not change which pairs are resolved in which order.  This keeps
-``Seeker.collision``'s magnet semantics untouched and makes the result
-independent of NumPy's summation order.
+The broad phase only *seeds* the narrow phase (the actual, order dependent
+inelastic collision response).  The narrow phase walks the candidates in the
+same ``(i, j)`` order as the old scalar loop and re-tests every pair exactly.
+Whenever a correction moves two bodies, their neighbourhoods are re-evaluated
+and any pair that has just come into contact is inserted into the stream at its
+ordered position.  A pair is therefore never missed because an earlier
+correction pushed two bodies together, and a pair that is already behind the
+current position is not revisited - exactly like the scalar reference loop,
+which tests each pair once in ``(i, j)`` order.  Switching broad phases changes
+neither the resolved pairs nor their order, and ``Seeker.collision``'s magnet
+semantics stay untouched.
 """
 
 from __future__ import annotations
 
+import heapq
 import math
 import os
 import typing
@@ -79,12 +85,12 @@ __all__ = [
 #: brute force broad phase.
 BRUTE_FORCE_LIMIT = 64
 
-#: Broad phase margin, relative to the contact distance.  Pairs up to one
-#: contact distance apart are handed to the narrow phase, so objects that are
-#: pushed into each other by an earlier correction of the same tick are usually
-#: still resolved immediately.  Anything that is missed is resolved on the next
-#: tick, where the overlapping state is detected again.
-_COLLISION_SLACK = 1.0
+#: Broad phase margin, relative to the contact distance.  Candidate pairs are
+#: selected with a tiny margin so that rounding differences between the
+#: vectorised distance and the exact narrow phase test can never hide a pair.
+#: This does *not* influence the simulation: every candidate is re-tested
+#: exactly against the current positions before it is resolved.
+_CANDIDATE_MARGIN = 1e-9
 
 _BACKENDS = ("numpy", "python")
 _backend = os.environ.get("SEEKERS_PHYSICS", "numpy").strip().lower()
@@ -411,8 +417,23 @@ def _spatial_hash_pairs(px: np.ndarray, py: np.ndarray, cell: float,
     return packed // n, packed % n
 
 
+def _grid_cell(radii: np.ndarray) -> float:
+    """Cell edge length for the spatial hash grid.
+
+    It is at least one contact distance (twice the largest radius), so the 3x3
+    neighbourhood of a cell covers every pair that can be in contact.
+    """
+    cell = 2.0 * float(radii.max()) * (1.0 + _CANDIDATE_MARGIN)
+    return cell if cell > 0.0 else 1.0
+
+
 def _close_pairs(px, py, radii, width, height):
-    """Broad phase: return index pairs that are within one contact distance."""
+    """Broad phase: candidate index pairs, sorted by ``(i, j)``.
+
+    The candidates are a superset of the pairs that are in contact *now*; the
+    narrow phase re-evaluates them and additionally follows the pairs that come
+    into contact while collisions are resolved.
+    """
     n = px.size
     if n < 2:
         empty = np.empty(0, dtype=np.int64)
@@ -421,25 +442,44 @@ def _close_pairs(px, py, radii, width, height):
     if n <= BRUTE_FORCE_LIMIT:
         index_i, index_j = np.triu_indices(n, k=1)
     else:
-        cell = 2.0 * float(radii.max()) * (1.0 + _COLLISION_SLACK)
-        if cell <= 0.0:
-            cell = 1.0
-        index_i, index_j = _spatial_hash_pairs(px, py, cell, width, height)
+        index_i, index_j = _spatial_hash_pairs(px, py, _grid_cell(radii), width, height)
 
     if index_i.size == 0:
         return index_i, index_j
 
     dx = _wrap(px[index_j] - px[index_i], width)
     dy = _wrap(py[index_j] - py[index_i], height)
-    min_dist = radii[index_i] + radii[index_j]
+    reach = (radii[index_i] + radii[index_j]) * (1.0 + _CANDIDATE_MARGIN)
 
-    # generous pre-filter; the exact test is recomputed during resolution
-    threshold = min_dist * (1.0 + _COLLISION_SLACK)
-    close = dx * dx + dy * dy < threshold * threshold
+    close = dx * dx + dy * dy < reach * reach
     return index_i[close], index_j[close]
 
 
-def _collide(phys1, phys2, world_) -> None:
+def _new_candidates(index: int, after: int, px, py, radii, n: int,
+                 width: float, height: float) -> list[int]:
+    """Packed pairs ``(index, k)`` that touch now and sort after *after*.
+
+    Used to repair the candidate stream after body *index* was moved by a
+    collision correction.  Pairs that already lie behind the current stream
+    position are not returned: the scalar reference loop has passed them and
+    must not revisit them either.
+    """
+    dx = _wrap(px - px[index], width)
+    dy = _wrap(py - py[index], height)
+    reach = (radii + radii[index]) * (1.0 + _CANDIDATE_MARGIN)
+
+    close = dx * dx + dy * dy < reach * reach
+    close[index] = False
+    if not close.any():
+        return []
+
+    others = np.flatnonzero(close)
+    packed = np.minimum(others, index) * n + np.maximum(others, index)
+    return packed[packed > after].tolist()
+
+
+def _collide(phys1, phys2, world_) -> bool:
+    """Resolve the collision of two bodies if they are in contact right now."""
     d = world_.torus_difference(phys2.position, phys1.position).squared_length()
     min_dist = phys1.radius + phys2.radius
 
@@ -448,12 +488,60 @@ def _collide(phys1, phys2, world_) -> None:
             seeker.Seeker.collision(phys1, phys2, world_)
         else:
             physical.Physical.collision(phys1, phys2, world_)
+        return True
+
+    return False
 
 
 def _detect_and_resolve(px, py, radii, bodies, world_) -> None:
-    index_i, index_j = _close_pairs(px, py, radii, world_.width, world_.height)
-    for i, j in zip(index_i.tolist(), index_j.tolist()):
-        _collide(bodies[i], bodies[j], world_)
+    """Resolve all collisions of one tick in the scalar loop's ``(i, j)`` order.
+
+    The pair stream starts with the broad phase candidates.  Every pair is
+    tested exactly with the positions it has at that moment.  A resolved
+    collision moves exactly the two bodies involved, so their neighbourhoods
+    are re-evaluated afterwards and newly touching pairs are merged into the
+    stream at their ordered position.  This reproduces ``game_logic._scalar_step``
+    bit for bit while keeping the broad phase purely an accelerator.
+    """
+    n = px.size
+    if n < 2:
+        return
+
+    width, height = world_.width, world_.height
+
+    index_i, index_j = _close_pairs(px, py, radii, width, height)
+    stream = (index_i * n + index_j).tolist()
+    cursor = 0
+    size = len(stream)
+    pending: list[int] = []
+
+    push = heapq.heappush
+    pop = heapq.heappop
+
+    while cursor < size or pending:
+        if pending and (cursor >= size or pending[0] < stream[cursor]):
+            current = pop(pending)
+        else:
+            current = stream[cursor]
+            cursor += 1
+
+        i, j = divmod(current, n)
+        if not _collide(bodies[i], bodies[j], world_):
+            continue
+
+        # A correction only moves the two bodies of this pair.  Refresh their
+        # rows (no-ops when px/py are the live physics arrays) and re-evaluate
+        # what they touch now.
+        position = bodies[i].position
+        px[i] = position.x
+        py[i] = position.y
+        position = bodies[j].position
+        px[j] = position.x
+        py[j] = position.y
+
+        for moved in (i, j):
+            for packed in _new_candidates(moved, current, px, py, radii, n, width, height):
+                push(pending, packed)
 
 
 def _resolve_collisions(state: _State, world_) -> None:
