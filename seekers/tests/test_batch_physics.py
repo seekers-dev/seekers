@@ -4,6 +4,7 @@ These tests deliberately do not need pygame rendering; they instantiate the game
 objects directly.
 """
 import copy
+import math
 import random
 import unittest
 from unittest import mock
@@ -652,6 +653,7 @@ class TestVectorViews(unittest.TestCase):
         np.testing.assert_allclose(rapid[1], slow[1], rtol=1e-9, atol=1e-9)
 
 
+@unittest.skipIf(np is None, "NumPy is not installed; the NumPy backend is unavailable")
 class TestDisabledCounter(unittest.TestCase):
     """``disabled_counter`` keeps its scalar semantics for every float value."""
 
@@ -858,16 +860,24 @@ class TestNumpyOptional(unittest.TestCase):
             batch.update_goals(seekers, goals, world_)
             batch.resolve_collisions(seekers + goals, world_)
 
-        np.testing.assert_allclose(
+        actual = (
             [b.position.x for b in seekers + goals]
             + [b.position.y for b in seekers + goals]
             + [b.velocity.x for b in seekers + goals]
-            + [b.velocity.y for b in seekers + goals],
+            + [b.velocity.y for b in seekers + goals]
+        )
+        expected = (
             [b.position.x for b in ref_seekers + ref_goals]
             + [b.position.y for b in ref_seekers + ref_goals]
             + [b.velocity.x for b in ref_seekers + ref_goals]
-            + [b.velocity.y for b in ref_seekers + ref_goals],
+            + [b.velocity.y for b in ref_seekers + ref_goals]
         )
+        self.assertEqual(len(actual), len(expected))
+        for left, right in zip(actual, expected):
+            self.assertTrue(
+                math.isclose(left, right, rel_tol=1e-7, abs_tol=0.0),
+                f"{left!r} != {right!r}",
+            )
         self.assertEqual(
             [s.disabled_counter for s in seekers],
             [s.disabled_counter for s in ref_seekers],
