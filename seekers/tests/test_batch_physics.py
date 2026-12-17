@@ -586,6 +586,122 @@ class TestVectorViews(unittest.TestCase):
         np.testing.assert_allclose(rapid[1], slow[1], rtol=1e-9, atol=1e-9)
 
 
+class TestDisabledCounter(unittest.TestCase):
+    """``disabled_counter`` keeps its scalar semantics for every float value."""
+
+    def _make_counter_game(self, counter):
+        players, camps, goals, world_ = make_state(
+            seed=21, players=1, seekers_per_player=1, goals=1
+        )
+        seeker_ = next(iter(players[0].seekers.values()))
+        seeker_.position = Vector(100.0, 100.0)
+        seeker_.target = Vector(300.0, 200.0)
+        seeker_.velocity = Vector(0.2, 0.1)
+        seeker_.acceleration = Vector(0.0, 0.0)
+        seeker_.magnet.strength = 1
+        seeker_.disabled_counter = counter
+        goals[0].position = Vector(140.0, 100.0)
+        goals[0].velocity = Vector(0.0, 0.0)
+        goals[0].acceleration = Vector(0.0, 0.0)
+        return players, camps, goals, world_, seeker_
+
+    def test_prepare_does_not_cast_counter_to_int(self):
+        """Fractional, negative and non-finite values must survive ``_prepare``."""
+        values = [1.5, -0.5, float("nan"), float("inf"), float("-inf")]
+        for value in values:
+            with self.subTest(value=value):
+                players, _, _, world_, seeker_ = self._make_counter_game(value)
+                state = batch._ensure([seeker_], [], world_)
+                batch._prepare(state)
+                self.assertEqual(state.counters.dtype, np.float64)
+                np.testing.assert_equal(state.counters.tolist()[0], value)
+                np.testing.assert_equal(seeker_.disabled_counter, value)
+
+    def test_counter_semantics_match_scalar_backend(self):
+        """All counter values must behave like the scalar ``Seeker`` code."""
+        counters = (
+            0.0, 2.0, 1.5, -1.0, -0.5,
+            float("nan"), float("inf"), float("-inf"),
+        )
+        for counter in counters:
+            with self.subTest(counter=counter):
+                players, camps, goals, world_, _ = self._make_counter_game(counter)
+                reference = copy.deepcopy((players, camps, goals))
+                ref_players, ref_camps, ref_goals = reference
+
+                for _ in range(3):
+                    game_logic.tick(players, camps, goals, [], world_, backend="numpy")
+                for _ in range(3):
+                    game_logic.tick(
+                        ref_players, ref_camps, ref_goals, [], world_, backend="python"
+                    )
+
+                seeker_ = next(iter(players[0].seekers.values()))
+                ref_seeker = next(iter(ref_players[0].seekers.values()))
+                goal_ = goals[0]
+                ref_goal = ref_goals[0]
+
+                np.testing.assert_allclose(
+                    [seeker_.position.x, seeker_.position.y,
+                     seeker_.velocity.x, seeker_.velocity.y,
+                     seeker_.acceleration.x, seeker_.acceleration.y],
+                    [ref_seeker.position.x, ref_seeker.position.y,
+                     ref_seeker.velocity.x, ref_seeker.velocity.y,
+                     ref_seeker.acceleration.x, ref_seeker.acceleration.y],
+                    rtol=1e-9, atol=1e-9,
+                )
+                np.testing.assert_allclose(
+                    [goal_.position.x, goal_.position.y,
+                     goal_.velocity.x, goal_.velocity.y,
+                     goal_.acceleration.x, goal_.acceleration.y],
+                    [ref_goal.position.x, ref_goal.position.y,
+                     ref_goal.velocity.x, ref_goal.velocity.y,
+                     ref_goal.acceleration.x, ref_goal.acceleration.y],
+                    rtol=1e-9, atol=1e-9,
+                )
+                np.testing.assert_allclose(
+                    seeker_.disabled_counter, ref_seeker.disabled_counter,
+                    rtol=0.0, atol=0.0, equal_nan=True,
+                )
+
+    def test_fractional_counter_is_decremented_exactly(self):
+        """1.5 must become 0.5, not be truncated to 1 and decremented to 0."""
+        players, camps, goals, world_, seeker_ = self._make_counter_game(1.5)
+
+        game_logic.tick(players, camps, goals, [], world_, backend="numpy")
+        self.assertEqual(seeker_.disabled_counter, 0.5)
+
+        game_logic.tick(players, camps, goals, [], world_, backend="numpy")
+        self.assertEqual(seeker_.disabled_counter, -0.5)
+
+    def test_negative_and_nan_counters_block_acceleration_but_not_magnet(self):
+        """Scalar semantics: acceleration only for ``== 0``, disabled only for ``> 0``."""
+        for counter in (-1.0, float("nan"), float("-inf")):
+            with self.subTest(counter=counter):
+                players, camps, goals, world_, seeker_ = self._make_counter_game(counter)
+
+                game_logic.tick(players, camps, goals, [], world_, backend="numpy")
+
+                # acceleration is zero, so only friction changes the velocity
+                self.assertEqual((seeker_.acceleration.x, seeker_.acceleration.y), (0.0, 0.0))
+                self.assertAlmostEqual(seeker_.velocity.x, 0.2 * 0.98)
+                self.assertAlmostEqual(seeker_.velocity.y, 0.1 * 0.98)
+                # not disabled: counter is untouched and the magnet still acts on goals
+                np.testing.assert_allclose(
+                    seeker_.disabled_counter, counter, rtol=0.0, atol=0.0, equal_nan=True
+                )
+                self.assertNotEqual(goals[0].velocity.x, 0.0)
+
+    def test_positive_infinity_stays_disabled(self):
+        players, camps, goals, world_, seeker_ = self._make_counter_game(float("inf"))
+
+        game_logic.tick(players, camps, goals, [], world_, backend="numpy")
+
+        self.assertEqual((seeker_.acceleration.x, seeker_.acceleration.y), (0.0, 0.0))
+        self.assertEqual(goals[0].velocity.x, 0.0)
+        self.assertTrue(np.isposinf(seeker_.disabled_counter))
+
+
 class TestNumpyOptional(unittest.TestCase):
     """Without NumPy the module must fall back to the scalar implementation."""
 
@@ -604,6 +720,7 @@ class TestNumpyOptional(unittest.TestCase):
                     batch.set_backend("numpy")
 
                 batch.set_backend("python")
+                self.assertEqual(batch.get_backend(), "python")
 
                 goal_list[0].position = camps[0].position.copy()
                 goal_list[0].owner = camps[0].owner
@@ -613,6 +730,47 @@ class TestNumpyOptional(unittest.TestCase):
                 self.assertEqual(goal_list[0].time_owned, goal_list[0].scoring_time + 1)
         finally:
             batch.set_backend(old_backend)
+
+    def test_exported_step_helpers_without_numpy(self):
+        """move_seekers, update_goals and resolve_collisions need np=None guards too."""
+        config = make_config()
+        world_ = world.World(config.map_width, config.map_height)
+        owner = player.Player(id="Owner", name="owner", score=0, seekers={})
+
+        def build():
+            first = seeker.Seeker.from_config(owner, "S0", Vector(100.0, 100.0), config)
+            second = seeker.Seeker.from_config(owner, "S1", Vector(105.0, 100.0), config)
+            goal_ = goal.Goal.from_config("G0", Vector(250.0, 200.0), config)
+            for s, target in ((first, Vector(300.0, 100.0)), (second, Vector(0.0, 0.0))):
+                s.target = target
+                s.velocity = Vector(0.1, 0.0)
+                s.magnet.strength = 1
+                s.disabled_counter = 2
+            return [first, second], [goal_]
+
+        seekers, goals = build()
+        ref_seekers, ref_goals = build()
+        game_logic._scalar_step(ref_seekers, ref_goals, world_)
+
+        with mock.patch.object(batch, "np", None):
+            batch.move_seekers(seekers, world_)
+            batch.update_goals(seekers, goals, world_)
+            batch.resolve_collisions(seekers + goals, world_)
+
+        np.testing.assert_allclose(
+            [b.position.x for b in seekers + goals]
+            + [b.position.y for b in seekers + goals]
+            + [b.velocity.x for b in seekers + goals]
+            + [b.velocity.y for b in seekers + goals],
+            [b.position.x for b in ref_seekers + ref_goals]
+            + [b.position.y for b in ref_seekers + ref_goals]
+            + [b.velocity.x for b in ref_seekers + ref_goals]
+            + [b.velocity.y for b in ref_seekers + ref_goals],
+        )
+        self.assertEqual(
+            [s.disabled_counter for s in seekers],
+            [s.disabled_counter for s in ref_seekers],
+        )
 
 
 if __name__ == "__main__":

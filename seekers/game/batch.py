@@ -68,7 +68,7 @@ except ImportError:  # fall back to the scalar backend when NumPy is unavailable
     np = None
 
 from . import physical, seeker
-from .vector import VectorView
+from .vector import Vector, VectorView
 
 __all__ = [
     "step",
@@ -206,7 +206,7 @@ class _State:
         self.acc = acc
         self.target = target
         self.strength = np.empty(n_s, dtype=np.float64)
-        self.counters = np.empty(n_s, dtype=np.int64)
+        self.counters = np.empty(n_s, dtype=np.float64)
 
 
 _state = _State()
@@ -245,12 +245,27 @@ def _ensure(seekers: list, goals: list | None, world_) -> _State:
 
 
 def _prepare(state: _State) -> None:
-    """Read the scalar (non-vector) attributes that may change between ticks."""
+    """Read the scalar (non-vector) attributes that may change between ticks.
+
+    ``disabled_counter`` is kept as float64 instead of being cast to an
+    integer, so fractional, negative and non-finite counters keep their exact
+    value.  The comparisons in :func:`_integrate_seekers` and
+    :func:`_integrate_goals` mirror the scalar ``Seeker`` semantics:
+
+    * acceleration is zero whenever ``disabled_counter != 0`` (including
+      negative values, NaN and both infinities),
+    * a seeker counts as disabled (magnet off, counter decremented) only when
+      ``disabled_counter > 0``,
+
+    so NaN is not disabled and keeps its value, ``+inf`` stays disabled and
+    ``+inf - 1 == +inf``, and negative / ``-inf`` counters have zero
+    acceleration but an active magnet and are never decremented.
+    """
     state.strength = np.array(
         [s.magnet.strength for s in state.seekers], dtype=np.float64
     )
     state.counters = np.array(
-        [s.disabled_counter for s in state.seekers], dtype=np.int64
+        [s.disabled_counter for s in state.seekers], dtype=np.float64
     )
 
 
@@ -272,6 +287,9 @@ def _integrate_seekers(state: _State, world_) -> None:
 
     strength = state.strength
     counters = state.counters
+    # Scalar Seeker.update_acceleration only accelerates for disabled_counter == 0,
+    # while is_disabled / recovery use disabled_counter > 0.
+    acceleration_disabled = counters != 0
     disabled = counters > 0
 
     # friction
@@ -286,7 +304,7 @@ def _integrate_seekers(state: _State, world_) -> None:
     np.divide(1.0, dist, out=inv, where=dist > 0)
     acc[:, 0] = dx * inv
     acc[:, 1] = dy * inv
-    acc[disabled] = 0.0
+    acc[acceleration_disabled] = 0.0
 
     thrust = base_thrust * np.where(strength != 0.0, slowdown, 1.0)
     vel += acc * thrust[:, None]
@@ -317,9 +335,12 @@ def _integrate_goals(state: _State, world_) -> None:
     thrust = np.array([g.base_thrust for g in state.goals], dtype=np.float64)
 
     if n_s:
-        # magnetic_force() is zero for disabled seekers and for r >= 1, where
-        # r = torus_distance / world.diameter * 10
-        active = np.flatnonzero((state.strength != 0.0) & (state.counters == 0))
+        # magnetic_force() is zero for disabled (disabled_counter > 0) seekers
+        # and for r >= 1, where r = torus_distance / world.diameter * 10.
+        # Negating `> 0` also keeps NaN counters active, like the scalar path.
+        active = np.flatnonzero(
+            (state.strength != 0.0) & ~(state.counters > 0)
+        )
         if active.size:
             source = state.pos[:n_s][active]
             dx = _wrap(pos[:, 0][:, None] - source[None, :, 0], width)
@@ -578,9 +599,9 @@ def move_seekers(seekers: typing.Sequence[seeker.Seeker], world_) -> None:
     """
     seekers = list(seekers)
 
-    if not all(type(s) is seeker.Seeker for s in seekers):
-        # Unknown subclass: keep the old scalar behaviour (which writes through
-        # the views as well).
+    if np is None or not all(type(s) is seeker.Seeker for s in seekers):
+        # NumPy unavailable or unknown subclass: keep the old scalar behaviour
+        # (which writes through the views as well when NumPy is present).
         for s in seekers:
             s.move(world_)
             if s.is_disabled:
@@ -599,6 +620,14 @@ def update_goals(seekers: typing.Sequence, goals: typing.Sequence, world_) -> No
     if not goals:
         return
 
+    if np is None:
+        for goal_ in goals:
+            goal_.acceleration = Vector(0, 0)
+            for seeker_ in seekers:
+                goal_.acceleration += seeker_.magnetic_force(world_, goal_.position)
+            goal_.move(world_)
+        return
+
     state = _ensure(seekers, goals, world_)
     _prepare(state)
     _integrate_goals(state, world_)
@@ -608,6 +637,12 @@ def resolve_collisions(bodies: typing.Sequence, world_) -> None:
     """Detect and resolve collisions between all bodies of one tick."""
     bodies = list(bodies)
     if len(bodies) < 2:
+        return
+
+    if np is None:
+        for i, phys1 in enumerate(bodies):
+            for phys2 in bodies[i + 1:]:
+                _collide(phys1, phys2, world_)
         return
 
     px, py = _positions(bodies)
