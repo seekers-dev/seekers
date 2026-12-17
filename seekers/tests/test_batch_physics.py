@@ -439,6 +439,51 @@ class TestCollisionStream(unittest.TestCase):
                 ]
                 self._assert_matches_scalar(lambda specs=specs: make_bodies(specs))
 
+    def test_dense_cluster_tests_each_pair_at_most_once(self):
+        """Repairing the stream must not re-queue pairs that are already pending."""
+        rng = random.Random(31)
+        specs = [
+            (
+                384.0 + rng.uniform(-30.0, 30.0),
+                384.0 + rng.uniform(-30.0, 30.0),
+                rng.uniform(-0.5, 0.5),
+                rng.uniform(-0.5, 0.5),
+                rng.uniform(0.5, 3.0),
+                10.0,
+            )
+            for _ in range(130)
+        ]
+
+        tested = []
+        original_collide = batch._collide
+
+        def counting_collide(phys1, phys2, world_):
+            tested.append((int(phys1.id[4:]), int(phys2.id[4:])))
+            return original_collide(phys1, phys2, world_)
+
+        old_limit = batch.BRUTE_FORCE_LIMIT
+        old_ratio = batch._DENSE_STREAM_RATIO
+        old_factor = batch._REPAIR_SWITCH_FACTOR
+        batch.BRUTE_FORCE_LIMIT = 0
+        # Force the sparse repair path to exercise deduplication.
+        batch._DENSE_STREAM_RATIO = 2.0
+        batch._REPAIR_SWITCH_FACTOR = float("inf")
+        try:
+            with mock.patch.object(batch, "_collide", side_effect=counting_collide):
+                bodies = make_bodies(specs)
+                batch.resolve_collisions(bodies, self.world)
+        finally:
+            batch.BRUTE_FORCE_LIMIT = old_limit
+            batch._DENSE_STREAM_RATIO = old_ratio
+            batch._REPAIR_SWITCH_FACTOR = old_factor
+
+        self.assertEqual(len(tested), len(set(tested)), "a pair was tested more than once")
+        self.assertLessEqual(len(tested), len(bodies) * (len(bodies) - 1) // 2)
+
+        reference = make_bodies(specs)
+        game_logic._scalar_collisions(reference, self.world)
+        np.testing.assert_array_equal(body_snapshot(bodies), body_snapshot(reference))
+
     def test_dense_seekers_match_scalar_loop(self):
         """Seeker collisions (magnet disabling) must match as well."""
         rng = random.Random(77)

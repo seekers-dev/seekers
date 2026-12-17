@@ -47,12 +47,15 @@ inelastic collision response).  The narrow phase walks the candidates in the
 same ``(i, j)`` order as the old scalar loop and re-tests every pair exactly.
 Whenever a correction moves two bodies, their neighbourhoods are re-evaluated
 and any pair that has just come into contact is inserted into the stream at its
-ordered position.  A pair is therefore never missed because an earlier
-correction pushed two bodies together, and a pair that is already behind the
-current position is not revisited - exactly like the scalar reference loop,
-which tests each pair once in ``(i, j)`` order.  Switching broad phases changes
-neither the resolved pairs nor their order, and ``Seeker.collision``'s magnet
-semantics stay untouched.
+ordered position.  Scheduled pairs are tracked so the repair step never inserts
+a duplicate.  A pair is therefore never missed because an earlier correction
+pushed two bodies together, and a pair that is already behind the current
+position is not revisited - exactly like the scalar reference loop, which tests
+each pair once in ``(i, j)`` order.  For very dense clusters, where almost every
+pair is close anyway, the stream falls back to the complete sorted pair list
+(and, during a dense cascade, switches to the remaining complete list) without
+repair work.  Switching broad phases changes neither the resolved pairs nor
+their order, and ``Seeker.collision``'s magnet semantics stay untouched.
 """
 
 from __future__ import annotations
@@ -91,6 +94,18 @@ BRUTE_FORCE_LIMIT = 64
 #: This does *not* influence the simulation: every candidate is re-tested
 #: exactly against the current positions before it is resolved.
 _CANDIDATE_MARGIN = 1e-9
+
+#: If the broad phase finds a large fraction of all body pairs already close,
+#: the collision graph is dense.  Repairing the stream after every correction
+#: then costs much more than testing the remaining pairs directly, so the
+#: sequential loop falls back to a complete sorted pair stream (the scalar
+#: reference order) without any repair work.
+_DENSE_STREAM_RATIO = 0.02
+
+#: Dynamic version of the same fallback for collision cascades whose initial
+#: density is low: after this many neighbourhood scans per body, switch to the
+#: complete remaining pair stream.
+_REPAIR_SWITCH_FACTOR = 4.0
 
 _BACKENDS = ("numpy", "python")
 _backend = os.environ.get("SEEKERS_PHYSICS", "numpy").strip().lower()
@@ -503,6 +518,15 @@ def _new_candidates(index: int, after: int, px, py, radii, n: int,
     return packed[packed > after].tolist()
 
 
+def _all_pairs(n: int, after: int = -1) -> list[int]:
+    """All packed pairs ``i < j`` sorted by ``(i, j)``, optionally after *after*."""
+    index_i, index_j = np.triu_indices(n, k=1)
+    packed = index_i * n + index_j
+    if after >= 0:
+        packed = packed[packed > after]
+    return packed.tolist()
+
+
 def _collide(phys1, phys2, world_) -> bool:
     """Resolve the collision of two bodies if they are in contact right now."""
     d = world_.torus_difference(phys2.position, phys1.position).squared_length()
@@ -534,11 +558,29 @@ def _detect_and_resolve(px, py, radii, bodies, world_) -> None:
 
     width, height = world_.width, world_.height
 
+    total_pairs = n * (n - 1) // 2
     index_i, index_j = _close_pairs(px, py, radii, width, height)
-    stream = (index_i * n + index_j).tolist()
+    dense = index_i.size >= total_pairs * _DENSE_STREAM_RATIO
+
+    if dense:
+        # In a dense cluster almost every pair is close anyway and corrections
+        # constantly re-touch the same neighbours.  Walk the complete pair
+        # stream in scalar order instead of maintaining a sparse repair heap.
+        stream = _all_pairs(n)
+        scheduled = None
+    else:
+        stream = (index_i * n + index_j).tolist()
+        # Every pair is tested exactly once, like in the scalar reference loop.
+        # Remember all pairs that are already in the stream or heap so that the
+        # repair step after a correction only inserts genuinely new pairs.
+        # Without this, dense clusters repeatedly re-insert the same touching
+        # pairs and the heap grows (and re-tests them) quadratically.
+        scheduled = set(stream)
+
     cursor = 0
     size = len(stream)
     pending: list[int] = []
+    repairs = 0
 
     push = heapq.heappush
     pop = heapq.heappop
@@ -564,8 +606,27 @@ def _detect_and_resolve(px, py, radii, bodies, world_) -> None:
         px[j] = position.x
         py[j] = position.y
 
+        if scheduled is None:
+            continue
+
+        # A dense cascade can start sparse and grow while resolving collisions.
+        # Once the neighbourhood scans cost more than the remaining complete
+        # pair stream, switch to that stream (all future pairs are still
+        # unvisited, so this preserves the scalar order without duplicates).
+        repairs += 2
+        if repairs * n >= total_pairs * _REPAIR_SWITCH_FACTOR:
+            stream = _all_pairs(n, current)
+            cursor = 0
+            size = len(stream)
+            pending.clear()
+            scheduled = None
+            continue
+
         for moved in (i, j):
             for packed in _new_candidates(moved, current, px, py, radii, n, width, height):
+                if packed in scheduled:
+                    continue
+                scheduled.add(packed)
                 push(pending, packed)
 
 
