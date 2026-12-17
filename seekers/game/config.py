@@ -42,6 +42,10 @@ class Config:
     goal_thrust: float
     goal_friction: float
 
+    # Default physics backend from [global] physics-backend. Kept at the end
+    # with a default so older Config(...) call sites and gRPC configs stay valid.
+    global_physics_backend: str = "numpy"
+
     @property
     def map_dimensions(self):
         return self.map_width, self.map_height
@@ -62,6 +66,7 @@ class Config:
             global_seekers=cp.getint("global", "seekers"),
             global_goals=cp.getint("global", "goals"),
             global_color_threshold=cp.getfloat("global", "color-threshold"),
+            global_physics_backend=cp.get("global", "physics-backend", fallback="numpy"),
 
             map_width=cp.getint("map", "width"),
             map_height=cp.getint("map", "height"),

@@ -30,6 +30,7 @@ def make_config(**overrides) -> Config:
         global_seekers=4,
         global_goals=8,
         global_color_threshold=0.1,
+        global_physics_backend="numpy",
         map_width=768,
         map_height=768,
         camp_width=65,
@@ -778,6 +779,28 @@ class TestDisabledCounter(unittest.TestCase):
         self.assertEqual((seeker_.acceleration.x, seeker_.acceleration.y), (0.0, 0.0))
         self.assertEqual(goals[0].velocity.x, 0.0)
         self.assertTrue(np.isposinf(seeker_.disabled_counter))
+
+
+class TestBackendConfig(unittest.TestCase):
+    """The default backend is configurable in config.ini."""
+
+    def test_config_reads_and_overrides_physics_backend(self):
+        config = Config.from_filepath("config.ini")
+        self.assertIn(config.global_physics_backend, batch._BACKENDS)
+
+        config.import_option("global", "physics-backend", "python")
+        self.assertEqual(config.global_physics_backend, "python")
+        self.assertEqual(Config.get_section_and_key("global_physics_backend"),
+                         ("global", "physics-backend"))
+
+    def test_missing_config_field_defaults_to_numpy(self):
+        import io
+
+        with open("config.ini") as f:
+            text = f.read().replace("physics-backend=numpy", "")
+
+        config = Config.from_file(io.StringIO(text))
+        self.assertEqual(config.global_physics_backend, "numpy")
 
 
 class TestNumpyOptional(unittest.TestCase):

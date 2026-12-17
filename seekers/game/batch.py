@@ -708,6 +708,17 @@ def resolve_collisions(bodies: typing.Sequence, world_) -> None:
                 _collide(phys1, phys2, world_)
         return
 
+    state = _state
+    if (
+        state.bodies == bodies
+        and state.pos is not None
+        and state.width == world_.width
+        and state.height == world_.height
+    ):
+        # The bodies are already backed by the live physics arrays.
+        _resolve_collisions(state, world_)
+        return
+
     px, py = _positions(bodies)
     radii = np.array([body.radius for body in bodies], dtype=np.float64)
     _detect_and_resolve(px, py, radii, bodies, world_)
@@ -810,9 +821,7 @@ def step(seekers, goals, world_) -> bool:
     if np is None or not _supports(seekers, goals):
         return False
 
-    state = _ensure(seekers, goals, world_)
-    _prepare(state)
-    _integrate_seekers(state, world_)
-    _integrate_goals(state, world_)
-    _resolve_collisions(state, world_)
+    move_seekers(seekers, world_)
+    update_goals(seekers, goals, world_)
+    resolve_collisions(seekers + goals, world_)
     return True
