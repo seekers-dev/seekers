@@ -53,8 +53,11 @@ The game ships with two physics backends:
 - `numpy` – vectorised NumPy implementation (faster, default when NumPy is installed)
 - `python` – original scalar implementation (useful for debugging and comparison)
 
-NumPy is optional and is **not** installed by `requirements.txt`. Install it to
-enable the vectorised backend:
+NumPy is optional for a plain pip install and is **not** a runtime requirement in
+`requirements.txt`. The Nix shell (used by the Docker tournament images), the
+prebuilt release binaries and the CI/test setup (`requirements-test.txt`) all
+include `numpy>=1.24`, so the vectorised backend is available by default there.
+For a manual pip installation, install it with:
 
 ```sh
 pip install "numpy>=1.24"
