@@ -60,6 +60,7 @@ their order, and ``Seeker.collision``'s magnet semantics stay untouched.
 
 from __future__ import annotations
 
+import dataclasses
 import heapq
 import math
 import os
@@ -131,29 +132,24 @@ def get_backend() -> str:
     return _backend
 
 
+@dataclasses.dataclass
 class _State:
     """Persistent SoA state of one running game."""
 
-    __slots__ = (
-        "seekers", "goals", "bodies", "n_s", "n_g", "width", "height",
-        "pos", "vel", "acc", "target", "strength", "counters", "lock",
-    )
-
-    def __init__(self):
-        self.seekers = None
-        self.goals = None
-        self.bodies = None
-        self.n_s = 0
-        self.n_g = 0
-        self.width = 0.0
-        self.height = 0.0
-        self.pos = None
-        self.vel = None
-        self.acc = None
-        self.target = None
-        self.strength = None
-        self.counters = None
-        self.lock = threading.RLock()
+    seekers: list | None = None
+    goals: list | None = None
+    bodies: list | None = None
+    n_s: int = 0
+    n_g: int = 0
+    width: float = 0.0
+    height: float = 0.0
+    pos: np.ndarray | None = None
+    vel: np.ndarray | None = None
+    acc: np.ndarray | None = None
+    target: np.ndarray | None = None
+    strength: np.ndarray | None = None
+    counters: np.ndarray | None = None
+    lock: typing.Any = dataclasses.field(default_factory=threading.RLock)
 
     def ensure(self, seekers: list, goals: list, world_) -> None:
         if (
