@@ -139,8 +139,6 @@ class _State:
     seekers: list | None = None
     goals: list | None = None
     bodies: list | None = None
-    n_s: int = 0
-    n_g: int = 0
     width: float = 0.0
     height: float = 0.0
     pos: np.ndarray | None = None
@@ -168,8 +166,7 @@ class _State:
         bodies = seekers + goals
 
         n_s = len(seekers)
-        n_g = len(goals)
-        n = n_s + n_g
+        n = n_s + len(goals)
 
         pos = np.empty((n, 2), dtype=np.float64)
         vel = np.empty((n, 2), dtype=np.float64)
@@ -211,8 +208,6 @@ class _State:
         self.seekers = seekers
         self.goals = goals
         self.bodies = bodies
-        self.n_s = n_s
-        self.n_g = n_g
         self.width = world_.width
         self.height = world_.height
         self.pos = pos
@@ -314,7 +309,7 @@ def _prepare(state: _State) -> None:
 
 
 def _integrate_seekers(state: _State, world_) -> None:
-    n = state.n_s
+    n = len(state.seekers)
     if n == 0:
         return
 
@@ -366,11 +361,10 @@ def _integrate_seekers(state: _State, world_) -> None:
 
 
 def _integrate_goals(state: _State, world_) -> None:
-    g_count = state.n_g
-    if g_count == 0:
+    if not state.goals:
         return
 
-    n_s = state.n_s
+    n_s = len(state.seekers)
     width, height = state.width, state.height
 
     pos = state.pos[n_s:]
@@ -776,8 +770,9 @@ def score_goals(goals, camps, backend: str | None = None) -> list[tuple[int, typ
     with physics_lock():
         state = _state
         if state.goals is not None and state.goals == goals:
-            gx = state.pos[state.n_s:, 0]
-            gy = state.pos[state.n_s:, 1]
+            n_s = len(state.seekers)
+            gx = state.pos[n_s:, 0]
+            gy = state.pos[n_s:, 1]
         else:
             gx, gy = _positions(goals)
 
