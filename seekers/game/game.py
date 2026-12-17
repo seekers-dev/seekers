@@ -70,7 +70,7 @@ class SeekersGame:
         self.clock = None
         self.ticks = 0
 
-    def _configure_physics_backend(self):
+    def _configure_physics_backend(self) -> None:
         """Apply the backend from config.ini unless SEEKERS_PHYSICS overrides it."""
         if os.environ.get("SEEKERS_PHYSICS", "").strip():
             return

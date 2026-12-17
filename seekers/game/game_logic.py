@@ -17,8 +17,8 @@ def tick(
     goals: list[goal.Goal],
     animations: list[draw.Animation],
     world_: world.World,
-    backend: str | None = None
-):
+    backend: str | None = None,
+) -> None:
     seekers = [s for p in players for s in p.seekers.values()]
 
     if backend is None:
@@ -44,7 +44,9 @@ def tick(
             animations.pop(i)
 
 
-def _scalar_collisions(physicals: list[physical.Physical], world_: world.World):
+def _scalar_collisions(
+    physicals: list[physical.Physical], world_: world.World
+) -> None:
     """Reference collision loop: every pair is tested exactly once, in order.
 
     This is the behaviour the vectorised backend has to reproduce.  The test
@@ -69,7 +71,9 @@ def _scalar_collisions(physicals: list[physical.Physical], world_: world.World):
             j += 1
 
 
-def _scalar_step(seekers: list[seeker.Seeker], goals: list[goal.Goal], world_: world.World):
+def _scalar_step(
+    seekers: list[seeker.Seeker], goals: list[goal.Goal], world_: world.World
+) -> None:
     """Reference implementation of the physics step, used for comparison/debugging."""
     # move and recover seekers
     for s in seekers:
@@ -95,8 +99,8 @@ def goal_scored(
     goal_index: int,
     goals: list[goal.Goal],
     animations: list[draw.Animation],
-    world_: world.World
-):
+    world_: world.World,
+) -> None:
     player_.score += 1
 
     goal_ = goals[goal_index]

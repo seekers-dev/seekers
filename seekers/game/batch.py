@@ -72,7 +72,7 @@ try:
 except ImportError:  # fall back to the scalar backend when NumPy is unavailable
     np = None
 
-from . import physical, seeker
+from . import camp, goal, physical, seeker, world
 from .vector import Vector, VectorView
 
 __all__ = [
@@ -83,6 +83,7 @@ __all__ = [
     "score_goals",
     "set_backend",
     "get_backend",
+    "physics_lock",
     "BRUTE_FORCE_LIMIT",
 ]
 
@@ -117,7 +118,7 @@ elif _backend not in _BACKENDS:
     _backend = "numpy"
 
 
-def set_backend(name: str):
+def set_backend(name: str) -> None:
     """Select the physics backend: ``"numpy"`` (default) or ``"python"``."""
     global _backend
     name = name.strip().lower()
@@ -136,9 +137,9 @@ def get_backend() -> str:
 class _State:
     """Persistent SoA state of one running game."""
 
-    seekers: list | None = None
-    goals: list | None = None
-    bodies: list | None = None
+    seekers: list[seeker.Seeker] | None = None
+    goals: list[goal.Goal] | None = None
+    bodies: list[physical.Physical] | None = None
     width: float = 0.0
     height: float = 0.0
     pos: np.ndarray | None = None
@@ -150,7 +151,10 @@ class _State:
     lock: typing.Any = dataclasses.field(default_factory=threading.RLock)
 
     def ensure(
-        self, seekers: list, world_, goals: list | None = None
+        self,
+        seekers: list[seeker.Seeker],
+        world_: world.World,
+        goals: list[goal.Goal] | None = None,
     ) -> None:
         """Reuse the current state if it still matches, otherwise rebuild it.
 
@@ -168,18 +172,24 @@ class _State:
 
         self._build(seekers, [] if goals is None else goals, world_)
 
-    def _build(self, seekers: list, goals: list, world_) -> None:
+    def _build(
+        self,
+        seekers: list[seeker.Seeker],
+        goals: list[goal.Goal],
+        world_: world.World,
+    ) -> None:
         seekers = list(seekers)
         goals = list(goals)
         bodies = seekers + goals
 
-        n_s = len(seekers)
-        n = n_s + len(goals)
+        number_seekers = len(seekers)
+        number_goals = len(goals)
+        number_bodies = number_seekers + number_goals
 
-        pos = np.empty((n, 2), dtype=np.float64)
-        vel = np.empty((n, 2), dtype=np.float64)
-        acc = np.empty((n, 2), dtype=np.float64)
-        target = np.empty((n_s, 2), dtype=np.float64)
+        pos = np.empty((number_bodies, 2), dtype=np.float64)
+        vel = np.empty((number_bodies, 2), dtype=np.float64)
+        acc = np.empty((number_bodies, 2), dtype=np.float64)
+        target = np.empty((number_seekers, 2), dtype=np.float64)
 
         for i, body in enumerate(bodies):
             position = body.position
@@ -222,19 +232,21 @@ class _State:
         self.vel = vel
         self.acc = acc
         self.target = target
-        self.strength = np.empty(n_s, dtype=np.float64)
-        self.counters = np.empty(n_s, dtype=np.float64)
+        self.strength = np.empty(number_seekers, dtype=np.float64)
+        self.counters = np.empty(number_seekers, dtype=np.float64)
 
 
 _state = _State()
 
 
-def physics_lock():
+def physics_lock() -> typing.Any:
     """Return the reentrant lock guarding the live physics state."""
     return _state.lock
 
 
-def _positions(items) -> tuple[np.ndarray, np.ndarray]:
+def _positions(
+    items: typing.Iterable[physical.Physical | camp.Camp],
+) -> tuple[np.ndarray, np.ndarray]:
     return (
         np.array([item.position.x for item in items], dtype=np.float64),
         np.array([item.position.y for item in items], dtype=np.float64),
@@ -277,7 +289,11 @@ def _normalize_positions(pos: np.ndarray, width: float, height: float) -> None:
     _check_finite_positions(pos)
 
 
-def _ensure(seekers: list, goals: list | None, world_) -> _State:
+def _ensure(
+    seekers: list[seeker.Seeker],
+    goals: list[goal.Goal] | None,
+    world_: world.World,
+) -> _State:
     state = _state
     state.ensure(seekers, world_, goals)
     return state
@@ -308,16 +324,16 @@ def _prepare(state: _State) -> None:
     )
 
 
-def _integrate_seekers(state: _State, world_) -> None:
-    n = len(state.seekers)
-    if n == 0:
+def _integrate_seekers(state: _State, world_: world.World) -> None:
+    number_seekers = len(state.seekers)
+    if number_seekers == 0:
         return
 
     width, height = state.width, state.height
 
-    pos = state.pos[:n]
-    vel = state.vel[:n]
-    acc = state.acc[:n]
+    pos = state.pos[:number_seekers]
+    vel = state.vel[:number_seekers]
+    acc = state.acc[:number_seekers]
     target = state.target
 
     friction = np.array([s.friction for s in state.seekers], dtype=np.float64)
@@ -340,7 +356,7 @@ def _integrate_seekers(state: _State, world_) -> None:
         dy = _wrap(target[:, 1] - pos[:, 1], height)
         dist = np.sqrt(dx * dx + dy * dy)
 
-        inv = np.zeros(n, dtype=np.float64)
+        inv = np.zeros(number_seekers, dtype=np.float64)
         np.divide(1.0, dist, out=inv, where=dist > 0)
         acc[:, 0] = dx * inv
         acc[:, 1] = dy * inv
@@ -360,29 +376,30 @@ def _integrate_seekers(state: _State, world_) -> None:
         seeker_.disabled_counter = int(counter) if counter.is_integer() else counter
 
 
-def _integrate_goals(state: _State, world_) -> None:
-    if not state.goals:
+def _integrate_goals(state: _State, world_: world.World) -> None:
+    number_goals = len(state.goals)
+    if number_goals == 0:
         return
 
-    n_s = len(state.seekers)
+    number_seekers = len(state.seekers)
     width, height = state.width, state.height
 
-    pos = state.pos[n_s:]
-    vel = state.vel[n_s:]
-    acc = state.acc[n_s:]
+    pos = state.pos[number_seekers:]
+    vel = state.vel[number_seekers:]
+    acc = state.acc[number_seekers:]
 
     friction = np.array([g.friction for g in state.goals], dtype=np.float64)
     thrust = np.array([g.base_thrust for g in state.goals], dtype=np.float64)
 
-    if n_s:
+    if number_seekers != 0:
         # magnetic_force() is zero for disabled (disabled_counter > 0) seekers
         # and for r >= 1, where r = torus_distance / world.diameter * 10.
         # Negating `> 0` also keeps NaN counters active, like the scalar path.
         active = np.flatnonzero(
             (state.strength != 0.0) & ~(state.counters > 0)
         )
-        if active.size:
-            source = state.pos[:n_s][active]
+        if active.size != 0:
+            source = state.pos[:number_seekers][active]
             dx = _wrap(pos[:, 0][:, None] - source[None, :, 0], width)
             dy = _wrap(pos[:, 1][:, None] - source[None, :, 1], height)
             dist = np.sqrt(dx * dx + dy * dy)
@@ -410,7 +427,13 @@ def _integrate_goals(state: _State, world_) -> None:
         _normalize_positions(pos, width, height)
 
 
-def _cell_indices(px, py, cell, width, height):
+def _cell_indices(
+    px: np.ndarray,
+    py: np.ndarray,
+    cell: float,
+    width: float,
+    height: float,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
     cells_x = max(1, int(width // cell))
     cells_y = max(1, int(height // cell))
     cell_w = width / cells_x
@@ -490,7 +513,13 @@ def _grid_cell(radii: np.ndarray) -> float:
     return cell if cell > 0.0 else 1.0
 
 
-def _close_pairs(px, py, radii, width, height):
+def _close_pairs(
+    px: np.ndarray,
+    py: np.ndarray,
+    radii: np.ndarray,
+    width: float,
+    height: float,
+) -> tuple[np.ndarray, np.ndarray]:
     """Broad phase: candidate index pairs, sorted by ``(i, j)``.
 
     The candidates are a superset of the pairs that are in contact *now*; the
@@ -518,8 +547,8 @@ def _close_pairs(px, py, radii, width, height):
     return index_i[close], index_j[close]
 
 
-def _new_candidates(index: int, after: int, px, py, radii, n: int,
-                 width: float, height: float) -> list[int]:
+def _new_candidates(index: int, after: int, px: np.ndarray, py: np.ndarray,
+                    radii: np.ndarray, n: int, width: float, height: float) -> list[int]:
     """Packed pairs ``(index, k)`` that touch now and sort after *after*.
 
     Used to repair the candidate stream after body *index* was moved by a
@@ -550,7 +579,11 @@ def _all_pairs(n: int, after: int = -1) -> list[int]:
     return packed.tolist()
 
 
-def _collide(phys1, phys2, world_) -> bool:
+def _collide(
+    phys1: physical.Physical,
+    phys2: physical.Physical,
+    world_: world.World,
+) -> bool:
     """Resolve the collision of two bodies if they are in contact right now."""
     d = world_.torus_difference(phys2.position, phys1.position).squared_length()
     min_dist = phys1.radius + phys2.radius
@@ -565,7 +598,13 @@ def _collide(phys1, phys2, world_) -> bool:
     return False
 
 
-def _detect_and_resolve(px, py, radii, bodies, world_) -> None:
+def _detect_and_resolve(
+    px: np.ndarray,
+    py: np.ndarray,
+    radii: np.ndarray,
+    bodies: typing.Sequence[physical.Physical],
+    world_: world.World,
+) -> None:
     """Resolve all collisions of one tick in the scalar loop's ``(i, j)`` order.
 
     The pair stream starts with the broad phase candidates.  Every pair is
@@ -653,7 +692,7 @@ def _detect_and_resolve(px, py, radii, bodies, world_) -> None:
                 push(pending, packed)
 
 
-def _resolve_collisions(state: _State, world_) -> None:
+def _resolve_collisions(state: _State, world_: world.World) -> None:
     bodies = state.bodies
     if len(bodies) < 2:
         return
@@ -664,7 +703,9 @@ def _resolve_collisions(state: _State, world_) -> None:
     )
 
 
-def _supports(seekers: list, goals: list) -> bool:
+def _supports(
+    seekers: list[seeker.Seeker], goals: list[goal.Goal]
+) -> bool:
     """Whether the fast path can handle these objects without changing behaviour."""
     if any(type(s) is not seeker.Seeker for s in seekers):
         return False
@@ -677,7 +718,9 @@ def _supports(seekers: list, goals: list) -> bool:
     return True
 
 
-def move_seekers(seekers: typing.Sequence[seeker.Seeker], world_) -> None:
+def move_seekers(
+    seekers: typing.Sequence[seeker.Seeker], world_: world.World
+) -> None:
     """Integrate all seekers for one tick (friction, thrust, wrap-around).
 
     Also decrements the disable counter of disabled seekers, matching the
@@ -700,7 +743,11 @@ def move_seekers(seekers: typing.Sequence[seeker.Seeker], world_) -> None:
         _integrate_seekers(state, world_)
 
 
-def update_goals(seekers: typing.Sequence, goals: typing.Sequence, world_) -> None:
+def update_goals(
+    seekers: typing.Sequence[seeker.Seeker],
+    goals: typing.Sequence[goal.Goal],
+    world_: world.World,
+) -> None:
     """Apply magnetic forces to all goals and integrate them for one tick."""
     seekers = list(seekers)
     goals = list(goals)
@@ -721,7 +768,9 @@ def update_goals(seekers: typing.Sequence, goals: typing.Sequence, world_) -> No
         _integrate_goals(state, world_)
 
 
-def resolve_collisions(bodies: typing.Sequence, world_) -> None:
+def resolve_collisions(
+    bodies: typing.Sequence[physical.Physical], world_: world.World
+) -> None:
     """Detect and resolve collisions between all bodies of one tick."""
     bodies = list(bodies)
     if len(bodies) < 2:
@@ -750,7 +799,11 @@ def resolve_collisions(bodies: typing.Sequence, world_) -> None:
         _detect_and_resolve(px, py, radii, bodies, world_)
 
 
-def score_goals(goals, camps, backend: str | None = None) -> list[tuple[int, typing.Any]]:
+def score_goals(
+    goals: typing.Sequence[goal.Goal],
+    camps: typing.Sequence[camp.Camp],
+    backend: str | None = None,
+) -> list[tuple[int, camp.Camp]]:
     """Score goals using the selected physics backend.
 
     The NumPy backend uses a vectorised camp containment test; the Python
@@ -770,9 +823,9 @@ def score_goals(goals, camps, backend: str | None = None) -> list[tuple[int, typ
     with physics_lock():
         state = _state
         if state.goals is not None and state.goals == goals:
-            n_s = len(state.seekers)
-            gx = state.pos[n_s:, 0]
-            gy = state.pos[n_s:, 1]
+            number_seekers = len(state.seekers)
+            gx = state.pos[number_seekers:, 0]
+            gy = state.pos[number_seekers:, 1]
         else:
             gx, gy = _positions(goals)
 
@@ -824,7 +877,10 @@ def score_goals(goals, camps, backend: str | None = None) -> list[tuple[int, typ
         return scored
 
 
-def _score_goals_scalar(goals, camps) -> list[tuple[int, typing.Any]]:
+def _score_goals_scalar(
+    goals: typing.Sequence[goal.Goal],
+    camps: typing.Sequence[camp.Camp],
+) -> list[tuple[int, camp.Camp]]:
     """Scalar fallback matching the original camp scoring loop."""
     scored = []
 
@@ -837,7 +893,11 @@ def _score_goals_scalar(goals, camps) -> list[tuple[int, typing.Any]]:
     return scored
 
 
-def step(seekers, goals, world_) -> bool:
+def step(
+    seekers: typing.Sequence[seeker.Seeker],
+    goals: typing.Sequence[goal.Goal],
+    world_: world.World,
+) -> bool:
     """Run the complete (vectorised) physics step of one tick.
 
     Returns ``False`` if the objects are not supported by the fast path; the

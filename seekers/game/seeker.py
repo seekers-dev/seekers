@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import math
+import typing
 
 from .config import *
 from .vector import *
 from . import physical, world
+
+if typing.TYPE_CHECKING:
+    from .player import Player
 
 __all__ = [
     "Magnet",
@@ -41,8 +45,8 @@ class Magnet:
 
 
 class Seeker(physical.Physical):
-    def __init__(self, owner, disabled_time: float, magnet_slowdown: float, base_thrust: float, *args,
-                 **kwargs):
+    def __init__(self, owner: Player, disabled_time: float, magnet_slowdown: float, base_thrust: float,
+                 *args: typing.Any, **kwargs: typing.Any) -> None:
         physical.Physical.__init__(self, *args, **kwargs)
 
         self._target = self.position.copy()
@@ -74,14 +78,14 @@ class Seeker(physical.Physical):
         return self._target
 
     @target.setter
-    def target(self, value: Vector):
+    def target(self, value: Vector) -> None:
         current = getattr(self, "_target", None)
         if isinstance(current, VectorView):
             current.assign(value)
         else:
             self._target = value
 
-    def _bind_target(self, target: Vector):
+    def _bind_target(self, target: Vector) -> None:
         """Internal: redirect the target into the physics arrays."""
         self._target = target
 

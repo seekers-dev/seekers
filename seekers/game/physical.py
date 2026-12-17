@@ -46,7 +46,7 @@ class Physical:
         return self._position
 
     @position.setter
-    def position(self, value: Vector):
+    def position(self, value: Vector) -> None:
         self._position = _update_vector(self._position, value)
 
     @property
@@ -54,7 +54,7 @@ class Physical:
         return self._velocity
 
     @velocity.setter
-    def velocity(self, value: Vector):
+    def velocity(self, value: Vector) -> None:
         self._velocity = _update_vector(self._velocity, value)
 
     @property
@@ -62,10 +62,12 @@ class Physical:
         return self._acceleration
 
     @acceleration.setter
-    def acceleration(self, value: Vector):
+    def acceleration(self, value: Vector) -> None:
         self._acceleration = _update_vector(self._acceleration, value)
 
-    def _bind_vectors(self, position: Vector, velocity: Vector, acceleration: Vector):
+    def _bind_vectors(
+        self, position: Vector, velocity: Vector, acceleration: Vector
+    ) -> None:
         """Internal: redirect the vector attributes into the physics arrays."""
         self._position = position
         self._velocity = velocity

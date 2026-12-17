@@ -51,7 +51,7 @@ class Config:
         return self.map_width, self.map_height
 
     @classmethod
-    def from_file(cls, file) -> "Config":
+    def from_file(cls, file: typing.TextIO) -> "Config":
         cp = configparser.ConfigParser()
         cp.read_file(file)
 

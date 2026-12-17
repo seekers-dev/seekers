@@ -3,10 +3,13 @@
 These tests deliberately do not need pygame rendering; they instantiate the game
 objects directly.
 """
+from __future__ import annotations
+
 import copy
 import math
 import random
 import threading
+import typing
 import unittest
 from unittest import mock
 
@@ -15,12 +18,12 @@ try:
 except ImportError:  # the backend must also work without NumPy
     np = None
 
-from seekers.game import batch, game_logic, goal, physical, player, seeker, world
+from seekers.game import batch, camp, game_logic, goal, physical, player, seeker, world
 from seekers.game.config import Config
 from seekers.game.vector import Vector, VectorView
 
 
-def make_config(**overrides) -> Config:
+def make_config(**overrides: typing.Any) -> Config:
     values = dict(
         global_wait_for_players=False,
         global_enable_rendering=False,
@@ -54,7 +57,9 @@ def make_config(**overrides) -> Config:
 
 
 def make_state(seed: int = 42, players: int = 2, seekers_per_player: int = 4, goals: int = 8,
-               **config_overrides):
+               **config_overrides: typing.Any) -> tuple[
+                   list[player.Player], list[camp.Camp], list[goal.Goal], world.World
+               ]:
     random.seed(seed)
     config = make_config(**config_overrides)
 
@@ -86,7 +91,9 @@ def make_state(seed: int = 42, players: int = 2, seekers_per_player: int = 4, go
     return player_list, camps, goal_list, world_
 
 
-def snapshot(player_list, goal_list):
+def snapshot(
+    player_list: list[player.Player], goal_list: list[goal.Goal]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     seekers = [s for p in player_list for s in p.seekers.values()]
     return (
         np.array([[s.position.x, s.position.y, s.velocity.x, s.velocity.y] for s in seekers]),
@@ -96,7 +103,7 @@ def snapshot(player_list, goal_list):
     )
 
 
-def camps_of(player_list):
+def camps_of(player_list: list[player.Player]) -> list[camp.Camp]:
     return [p.camp for p in player_list]
 
 
@@ -334,7 +341,7 @@ class TestVectorisedPhysics(unittest.TestCase):
         batch.set_backend("numpy")
 
 
-def body_snapshot(bodies):
+def body_snapshot(bodies: list[physical.Physical]) -> np.ndarray:
     """Positions and velocities of arbitrary physical bodies as a float array."""
     return np.array(
         [[b.position.x, b.position.y, b.velocity.x, b.velocity.y] for b in bodies],
@@ -342,7 +349,11 @@ def body_snapshot(bodies):
     )
 
 
-def make_bodies(specs):
+def make_bodies(
+    specs: typing.Iterable[
+        tuple[float, float, float, float, float, float]
+    ],
+) -> list[physical.Physical]:
     """Build plain :class:`Physical` bodies from ``(x, y, vx, vy, mass, radius)``."""
     return [
         physical.Physical(f"Body{i}", Vector(x, y), Vector(vx, vy), mass, radius, 0.02)
@@ -350,7 +361,12 @@ def make_bodies(specs):
     ]
 
 
-def make_seekers(specs, config):
+def make_seekers(
+    specs: typing.Iterable[
+        tuple[float, float, float, float, float, float, float]
+    ],
+    config: Config,
+) -> list[seeker.Seeker]:
     """Build :class:`Seeker` bodies from ``(x, y, vx, vy, mass, radius, magnet)``."""
     owner = player.Player(id="Owner", name="owner", score=0, seekers={})
     bodies = []
@@ -365,7 +381,7 @@ def make_seekers(specs, config):
     return bodies
 
 
-def seeker_snapshot(bodies):
+def seeker_snapshot(bodies: list[seeker.Seeker]) -> np.ndarray:
     """Physics state plus the magnet/disable state changed by ``Seeker.collision``."""
     state = body_snapshot(bodies)
     extra = np.array(
@@ -386,11 +402,15 @@ class TestCollisionStream(unittest.TestCase):
     bit for bit.
     """
 
-    def setUp(self):
+    def setUp(self) -> None:
         self.world = world.World(768, 768)
         self.config = make_config()
 
-    def _resolve(self, build, limit):
+    def _resolve(
+        self,
+        build: typing.Callable[[], list[physical.Physical]],
+        limit: int,
+    ) -> list[physical.Physical]:
         bodies = build()
         old_limit = batch.BRUTE_FORCE_LIMIT
         batch.BRUTE_FORCE_LIMIT = limit
@@ -400,12 +420,18 @@ class TestCollisionStream(unittest.TestCase):
             batch.BRUTE_FORCE_LIMIT = old_limit
         return bodies
 
-    def _reference(self, build):
+    def _reference(
+        self, build: typing.Callable[[], list[physical.Physical]]
+    ) -> list[physical.Physical]:
         bodies = build()
         game_logic._scalar_collisions(bodies, self.world)
         return bodies
 
-    def _assert_matches_scalar(self, build, snapshot_=body_snapshot):
+    def _assert_matches_scalar(
+        self,
+        build: typing.Callable[[], list[physical.Physical]],
+        snapshot_: typing.Callable[[typing.Any], np.ndarray] = body_snapshot,
+    ) -> None:
         reference = snapshot_(self._reference(build))
         # 10**9 forces the brute force broad phase, 0 forces the spatial grid
         for limit in (10 ** 9, 0):
@@ -420,7 +446,7 @@ class TestCollisionStream(unittest.TestCase):
         pair.  The correction of (A, B) moves B by 104 units, straight into C.
         """
 
-        def build():
+        def build() -> list[physical.Physical]:
             return make_bodies([
                 (100.0, 300.0, 0.0, 0.0, 1.0, 100.0),  # A
                 (101.0, 300.0, 0.0, 0.0, 1.0, 5.0),    # B
@@ -480,7 +506,11 @@ class TestCollisionStream(unittest.TestCase):
         tested = []
         original_collide = batch._collide
 
-        def counting_collide(phys1, phys2, world_):
+        def counting_collide(
+            phys1: physical.Physical,
+            phys2: physical.Physical,
+            world_: world.World,
+        ) -> bool:
             tested.append((int(phys1.id[4:]), int(phys2.id[4:])))
             return original_collide(phys1, phys2, world_)
 
@@ -603,12 +633,12 @@ class TestVectorViews(unittest.TestCase):
         read_started = threading.Event()
 
         class PausingMemory:
-            def __getitem__(self, key):
+            def __getitem__(self, key: tuple[int, int]) -> float:
                 if key == (0, 0):
                     read_started.set()
                 return storage[key]
 
-            def __setitem__(self, key, value):
+            def __setitem__(self, key: tuple[int, int], value: float) -> None:
                 storage[key] = value
                 if key == (0, 0):
                     wrote_x.set()
@@ -617,7 +647,7 @@ class TestVectorViews(unittest.TestCase):
         view = VectorView(PausingMemory(), 0)
         result = []
 
-        def reader():
+        def reader() -> None:
             snapshot = view.copy()
             result.append((snapshot.x, snapshot.y))
 
@@ -714,7 +744,11 @@ class TestVectorViews(unittest.TestCase):
 class TestDisabledCounter(unittest.TestCase):
     """``disabled_counter`` keeps its scalar semantics for every float value."""
 
-    def _make_counter_game(self, counter):
+    def _make_counter_game(
+        self, counter: float | int
+    ) -> tuple[
+        list[player.Player], list[camp.Camp], list[goal.Goal], world.World, seeker.Seeker
+    ]:
         players, camps, goals, world_ = make_state(
             seed=21, players=1, seekers_per_player=1, goals=1
         )
@@ -844,7 +878,9 @@ class TestDisabledCounter(unittest.TestCase):
 class TestNonFinitePhysics(unittest.TestCase):
     """NaN/Inf positions must fail like in the scalar backend, not propagate."""
 
-    def _make_game(self):
+    def _make_game(self) -> tuple[
+        list[player.Player], list[camp.Camp], list[goal.Goal], world.World, seeker.Seeker
+    ]:
         players, camps, goals, world_ = make_state(
             seed=22, players=1, seekers_per_player=1, goals=1
         )
@@ -858,7 +894,13 @@ class TestNonFinitePhysics(unittest.TestCase):
         goals[0].velocity = Vector(0.0, 0.0)
         return players, camps, goals, world_, seeker_
 
-    def _mutate(self, name, value, goals, seeker_):
+    def _mutate(
+        self,
+        name: str,
+        value: float,
+        goals: list[goal.Goal],
+        seeker_: seeker.Seeker,
+    ) -> None:
         if name == "seeker position":
             seeker_.position = Vector(value, 100.0)
         elif name == "seeker target":
@@ -955,7 +997,7 @@ class TestNumpyOptional(unittest.TestCase):
         world_ = world.World(config.map_width, config.map_height)
         owner = player.Player(id="Owner", name="owner", score=0, seekers={})
 
-        def build():
+        def build() -> tuple[list[seeker.Seeker], list[goal.Goal]]:
             first = seeker.Seeker.from_config(owner, "S0", Vector(100.0, 100.0), config)
             second = seeker.Seeker.from_config(owner, "S1", Vector(105.0, 100.0), config)
             goal_ = goal.Goal.from_config("G0", Vector(250.0, 200.0), config)
