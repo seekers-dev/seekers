@@ -783,6 +783,64 @@ class TestDisabledCounter(unittest.TestCase):
         self.assertTrue(np.isposinf(seeker_.disabled_counter))
 
 
+@unittest.skipIf(np is None, "NumPy is not installed; the NumPy backend is unavailable")
+class TestNonFinitePhysics(unittest.TestCase):
+    """NaN/Inf positions must fail like in the scalar backend, not propagate."""
+
+    def _make_game(self):
+        players, camps, goals, world_ = make_state(
+            seed=22, players=1, seekers_per_player=1, goals=1
+        )
+        seeker_ = next(iter(players[0].seekers.values()))
+        seeker_.position = Vector(100.0, 100.0)
+        seeker_.target = Vector(300.0, 200.0)
+        seeker_.velocity = Vector(0.2, 0.1)
+        seeker_.disabled_counter = 0
+        seeker_.magnet.strength = 0
+        goals[0].position = Vector(140.0, 100.0)
+        goals[0].velocity = Vector(0.0, 0.0)
+        return players, camps, goals, world_, seeker_
+
+    def _mutate(self, name, value, goals, seeker_):
+        if name == "seeker position":
+            seeker_.position = Vector(value, 100.0)
+        elif name == "seeker target":
+            seeker_.target = Vector(value, 200.0)
+        elif name == "seeker velocity":
+            seeker_.velocity = Vector(value, 0.1)
+        elif name == "goal position":
+            goals[0].position = Vector(value, 100.0)
+        elif name == "goal velocity":
+            goals[0].velocity = Vector(value, 0.0)
+        else:
+            raise AssertionError(name)
+
+    def test_non_finite_state_raises_value_error_in_both_backends(self):
+        names = (
+            "seeker position",
+            "seeker target",
+            "seeker velocity",
+            "goal position",
+            "goal velocity",
+        )
+        values = (float("nan"), float("inf"), float("-inf"))
+        for backend in ("python", "numpy"):
+            for name in names:
+                for value in values:
+                    with self.subTest(backend=backend, field=name, value=value):
+                        players, camps, goals, world_, seeker_ = self._make_game()
+                        # Run one tick first so the NumPy backend has bound
+                        # the vector attributes to its arrays.
+                        game_logic.tick(
+                            players, camps, goals, [], world_, backend=backend
+                        )
+                        self._mutate(name, value, goals, seeker_)
+                        with self.assertRaises(ValueError):
+                            game_logic.tick(
+                                players, camps, goals, [], world_, backend=backend
+                            )
+
+
 class TestBackendConfig(unittest.TestCase):
     """The default backend is configurable in config.ini."""
 

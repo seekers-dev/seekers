@@ -245,6 +245,31 @@ def _wrap(delta: np.ndarray, size: float) -> np.ndarray:
     return (delta + size / 2) % size - size / 2
 
 
+def _check_finite_positions(pos: np.ndarray) -> None:
+    finite = np.isfinite(pos).all(axis=1)
+    if not finite.all():
+        index = int(np.flatnonzero(~finite)[0])
+        x = float(pos[index, 0])
+        y = float(pos[index, 1])
+        raise ValueError(
+            f"Position must be finite, got ({x!r}, {y!r}) for body {index}."
+        )
+
+
+def _normalize_positions(pos: np.ndarray, width: float, height: float) -> None:
+    """Wrap positions onto the torus and reject non-finite values.
+
+    The scalar backend's :meth:`World.normalize_position` raises ``ValueError``
+    for NaN/Inf positions; the vectorised path must do the same instead of
+    letting NaN silently propagate through the simulation.
+    """
+    _check_finite_positions(pos)
+    with np.errstate(over="ignore", invalid="ignore"):
+        pos[:, 0] -= np.floor(pos[:, 0] / width) * width
+        pos[:, 1] -= np.floor(pos[:, 1] / height) * height
+    _check_finite_positions(pos)
+
+
 def _ensure(seekers: list, goals: list | None, world_) -> _State:
     state = _state
     if goals is None:
@@ -307,26 +332,26 @@ def _integrate_seekers(state: _State, world_) -> None:
     acceleration_disabled = counters != 0
     disabled = counters > 0
 
-    # friction
-    vel *= (1.0 - friction)[:, None]
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        # friction
+        vel *= (1.0 - friction)[:, None]
 
-    # acceleration towards the target (unit vector), zero while disabled
-    dx = _wrap(target[:, 0] - pos[:, 0], width)
-    dy = _wrap(target[:, 1] - pos[:, 1], height)
-    dist = np.sqrt(dx * dx + dy * dy)
+        # acceleration towards the target (unit vector), zero while disabled
+        dx = _wrap(target[:, 0] - pos[:, 0], width)
+        dy = _wrap(target[:, 1] - pos[:, 1], height)
+        dist = np.sqrt(dx * dx + dy * dy)
 
-    inv = np.zeros(n, dtype=np.float64)
-    np.divide(1.0, dist, out=inv, where=dist > 0)
-    acc[:, 0] = dx * inv
-    acc[:, 1] = dy * inv
-    acc[acceleration_disabled] = 0.0
+        inv = np.zeros(n, dtype=np.float64)
+        np.divide(1.0, dist, out=inv, where=dist > 0)
+        acc[:, 0] = dx * inv
+        acc[:, 1] = dy * inv
+        acc[acceleration_disabled] = 0.0
 
-    thrust = base_thrust * np.where(strength != 0.0, slowdown, 1.0)
-    vel += acc * thrust[:, None]
+        thrust = base_thrust * np.where(strength != 0.0, slowdown, 1.0)
+        vel += acc * thrust[:, None]
 
-    pos += vel
-    pos[:, 0] -= np.floor(pos[:, 0] / width) * width
-    pos[:, 1] -= np.floor(pos[:, 1] / height) * height
+        pos += vel
+        _normalize_positions(pos, width, height)
 
     # disabled seekers recover one counter step per tick
     counters -= disabled
@@ -379,12 +404,12 @@ def _integrate_goals(state: _State, world_) -> None:
     else:
         acc[:] = 0.0
 
-    vel *= (1.0 - friction)[:, None]
-    vel += acc * thrust[:, None]
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        vel *= (1.0 - friction)[:, None]
+        vel += acc * thrust[:, None]
 
-    pos += vel
-    pos[:, 0] -= np.floor(pos[:, 0] / width) * width
-    pos[:, 1] -= np.floor(pos[:, 1] / height) * height
+        pos += vel
+        _normalize_positions(pos, width, height)
 
 
 def _cell_indices(px, py, cell, width, height):
