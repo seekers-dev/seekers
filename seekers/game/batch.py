@@ -149,16 +149,24 @@ class _State:
     counters: np.ndarray | None = None
     lock: typing.Any = dataclasses.field(default_factory=threading.RLock)
 
-    def ensure(self, seekers: list, goals: list, world_) -> None:
+    def ensure(
+        self, seekers: list, world_, goals: list | None = None
+    ) -> None:
+        """Reuse the current state if it still matches, otherwise rebuild it.
+
+        ``goals=None`` means the goal list is not compared (and therefore kept
+        intact when only the seekers are integrated), unless a rebuild is
+        needed, in which case the state is rebuilt without goals.
+        """
         if (
             self.seekers == seekers
-            and self.goals == goals
             and self.width == world_.width
             and self.height == world_.height
+            and (goals is None or self.goals == goals)
         ):
             return
 
-        self._build(seekers, goals, world_)
+        self._build(seekers, [] if goals is None else goals, world_)
 
     def _build(self, seekers: list, goals: list, world_) -> None:
         seekers = list(seekers)
@@ -271,15 +279,7 @@ def _normalize_positions(pos: np.ndarray, width: float, height: float) -> None:
 
 def _ensure(seekers: list, goals: list | None, world_) -> _State:
     state = _state
-    if goals is None:
-        if (
-            state.seekers == seekers
-            and state.width == world_.width
-            and state.height == world_.height
-        ):
-            return state
-        goals = []
-    state.ensure(seekers, goals, world_)
+    state.ensure(seekers, world_, goals)
     return state
 
 
