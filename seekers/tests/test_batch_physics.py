@@ -6,6 +6,7 @@ objects directly.
 import copy
 import math
 import random
+import threading
 import unittest
 from unittest import mock
 
@@ -594,6 +595,62 @@ class TestVectorViews(unittest.TestCase):
         deep = copy.deepcopy(view)
         self.assertIs(type(deep), Vector)
         self.assertEqual((deep.x, deep.y), (3.0, 4.0))
+
+    def test_assign_is_atomic_with_copy_concurrent_reader(self):
+        storage = np.zeros((1, 2), dtype=np.float64)
+        wrote_x = threading.Event()
+        release = threading.Event()
+        read_started = threading.Event()
+
+        class PausingMemory:
+            def __getitem__(self, key):
+                if key == (0, 0):
+                    read_started.set()
+                return storage[key]
+
+            def __setitem__(self, key, value):
+                storage[key] = value
+                if key == (0, 0):
+                    wrote_x.set()
+                    release.wait(1.0)
+
+        view = VectorView(PausingMemory(), 0)
+        result = []
+
+        def reader():
+            snapshot = view.copy()
+            result.append((snapshot.x, snapshot.y))
+
+        writer = threading.Thread(target=view.assign, args=(Vector(1.0, 2.0),))
+        reader_thread = threading.Thread(target=reader)
+        writer.start()
+        try:
+            self.assertTrue(wrote_x.wait(1.0))
+            reader_thread.start()
+            # The reader must not enter the memory between the two writes; it
+            # would otherwise observe the torn vector (1.0, 0.0).
+            self.assertFalse(read_started.wait(0.1))
+        finally:
+            release.set()
+
+        writer.join(1.0)
+        reader_thread.join(1.0)
+        self.assertFalse(writer.is_alive())
+        self.assertFalse(reader_thread.is_alive())
+        self.assertEqual(result, [(1.0, 2.0)])
+
+    def test_physics_views_share_one_lock(self):
+        player_list, camps, goal_list, world_ = make_state(
+            seed=5, players=1, seekers_per_player=1, goals=0
+        )
+        game_logic.tick(player_list, camps, goal_list, [], world_, backend="numpy")
+
+        seeker_ = next(iter(player_list[0].seekers.values()))
+        self.assertIsInstance(seeker_.position, VectorView)
+        lock = seeker_.position._lock
+        self.assertIs(seeker_.velocity._lock, lock)
+        self.assertIs(seeker_.acceleration._lock, lock)
+        self.assertIs(seeker_.target._lock, lock)
 
     def test_external_changes_are_used_by_next_tick(self):
         player_list, camps, goal_list, world_ = make_state(

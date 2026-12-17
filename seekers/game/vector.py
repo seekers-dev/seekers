@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import typing
 
 
@@ -119,42 +120,65 @@ class VectorView(Vector):
     The backing object is a writable two dimensional ``memoryview`` (shape
     ``(n, 2)``); ``index`` selects the row.  Arithmetic and :meth:`copy` return
     ordinary, detached :class:`Vector` instances.
+
+    All views of one physics state share a reentrant *lock*.  It makes
+    :meth:`assign` and :meth:`copy` see/write both components as one consistent
+    pair even when the gRPC thread updates a target while the game loop is
+    running (``wait-for-players=false``).
     """
 
-    __slots__ = ("_memory", "_index")
+    __slots__ = ("_memory", "_index", "_lock")
 
-    def __init__(self, memory, index: int):
+    def __init__(self, memory, index: int, lock=None):
         # intentionally does not call Vector.__init__: x/y are properties
         self._memory = memory
         self._index = index
+        self._lock = lock if lock is not None else threading.RLock()
 
     @property
     def x(self) -> float:
-        return self._memory[self._index, 0]
+        with self._lock:
+            return self._memory[self._index, 0]
 
     @x.setter
     def x(self, value: float):
-        self._memory[self._index, 0] = value
+        with self._lock:
+            self._memory[self._index, 0] = value
 
     @property
     def y(self) -> float:
-        return self._memory[self._index, 1]
+        with self._lock:
+            return self._memory[self._index, 1]
 
     @y.setter
     def y(self, value: float):
-        self._memory[self._index, 1] = value
+        with self._lock:
+            self._memory[self._index, 1] = value
+
+    def _snapshot_xy(self) -> tuple[float, float]:
+        with self._lock:
+            return (
+                self._memory[self._index, 0],
+                self._memory[self._index, 1],
+            )
 
     def assign(self, other):
-        """Copy the components of *other* into the backing array."""
+        """Copy the components of *other* into the backing array atomically."""
+        if isinstance(other, VectorView):
+            x, y = other._snapshot_xy()
+        else:
+            x, y = other.x, other.y
         index = self._index
         memory = self._memory
-        memory[index, 0] = other.x
-        memory[index, 1] = other.y
+        with self._lock:
+            memory[index, 0] = x
+            memory[index, 1] = y
 
     def copy(self) -> Vector:
         index = self._index
         memory = self._memory
-        return Vector(memory[index, 0], memory[index, 1])
+        with self._lock:
+            return Vector(memory[index, 0], memory[index, 1])
 
     def __copy__(self) -> Vector:
         return self.copy()
@@ -163,4 +187,5 @@ class VectorView(Vector):
         return self.copy()
 
     def __reduce__(self):
-        return Vector, (self.x, self.y)
+        x, y = self._snapshot_xy()
+        return Vector, (x, y)

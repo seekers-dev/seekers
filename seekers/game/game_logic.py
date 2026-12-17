@@ -24,14 +24,17 @@ def tick(
     if backend is None:
         backend = batch.get_backend()
 
-    if backend == "numpy" and batch.step(seekers, goals, world_):
-        pass
-    else:
-        _scalar_step(seekers, goals, world_)
+    # Keep the whole physics step and scoring atomic with respect to vector
+    # updates from other threads (e.g. gRPC commands when players are not waited for).
+    with batch.physics_lock():
+        if backend == "numpy" and batch.step(seekers, goals, world_):
+            pass
+        else:
+            _scalar_step(seekers, goals, world_)
 
-    # handle goals and scoring
-    for goal_index, camp_ in batch.score_goals(goals, camps, backend=backend):
-        goal_scored(camp_.owner, goal_index, goals, animations, world_)
+        # handle goals and scoring
+        for goal_index, camp_ in batch.score_goals(goals, camps, backend=backend):
+            goal_scored(camp_.owner, goal_index, goals, animations, world_)
 
     # advance animations
     for i, animation in enumerate(animations):

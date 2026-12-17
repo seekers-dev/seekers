@@ -63,6 +63,7 @@ from __future__ import annotations
 import heapq
 import math
 import os
+import threading
 import typing
 
 try:
@@ -135,7 +136,7 @@ class _State:
 
     __slots__ = (
         "seekers", "goals", "bodies", "n_s", "n_g", "width", "height",
-        "pos", "vel", "acc", "target", "strength", "counters",
+        "pos", "vel", "acc", "target", "strength", "counters", "lock",
     )
 
     def __init__(self):
@@ -152,6 +153,7 @@ class _State:
         self.target = None
         self.strength = None
         self.counters = None
+        self.lock = threading.RLock()
 
     def ensure(self, seekers: list, goals: list, world_) -> None:
         if (
@@ -199,15 +201,16 @@ class _State:
         acc_memory = memoryview(acc)
         target_memory = memoryview(target)
 
+        lock = self.lock
         for i, body in enumerate(bodies):
             body._bind_vectors(
-                VectorView(pos_memory, i),
-                VectorView(vel_memory, i),
-                VectorView(acc_memory, i),
+                VectorView(pos_memory, i, lock=lock),
+                VectorView(vel_memory, i, lock=lock),
+                VectorView(acc_memory, i, lock=lock),
             )
 
         for i, seeker_ in enumerate(seekers):
-            seeker_._bind_target(VectorView(target_memory, i))
+            seeker_._bind_target(VectorView(target_memory, i, lock=lock))
 
         self.seekers = seekers
         self.goals = goals
@@ -225,6 +228,11 @@ class _State:
 
 
 _state = _State()
+
+
+def physics_lock():
+    """Return the reentrant lock guarding the live physics state."""
+    return _state.lock
 
 
 def _positions(items) -> tuple[np.ndarray, np.ndarray]:
@@ -687,18 +695,19 @@ def move_seekers(seekers: typing.Sequence[seeker.Seeker], world_) -> None:
     """
     seekers = list(seekers)
 
-    if np is None or not all(type(s) is seeker.Seeker for s in seekers):
-        # NumPy unavailable or unknown subclass: keep the old scalar behaviour
-        # (which writes through the views as well when NumPy is present).
-        for s in seekers:
-            s.move(world_)
-            if s.is_disabled:
-                s.disabled_counter -= 1
-        return
+    with physics_lock():
+        if np is None or not all(type(s) is seeker.Seeker for s in seekers):
+            # NumPy unavailable or unknown subclass: keep the old scalar behaviour
+            # (which writes through the views as well when NumPy is present).
+            for s in seekers:
+                s.move(world_)
+                if s.is_disabled:
+                    s.disabled_counter -= 1
+            return
 
-    state = _ensure(seekers, None, world_)
-    _prepare(state)
-    _integrate_seekers(state, world_)
+        state = _ensure(seekers, None, world_)
+        _prepare(state)
+        _integrate_seekers(state, world_)
 
 
 def update_goals(seekers: typing.Sequence, goals: typing.Sequence, world_) -> None:
@@ -708,17 +717,18 @@ def update_goals(seekers: typing.Sequence, goals: typing.Sequence, world_) -> No
     if not goals:
         return
 
-    if np is None:
-        for goal_ in goals:
-            goal_.acceleration = Vector(0, 0)
-            for seeker_ in seekers:
-                goal_.acceleration += seeker_.magnetic_force(world_, goal_.position)
-            goal_.move(world_)
-        return
+    with physics_lock():
+        if np is None:
+            for goal_ in goals:
+                goal_.acceleration = Vector(0, 0)
+                for seeker_ in seekers:
+                    goal_.acceleration += seeker_.magnetic_force(world_, goal_.position)
+                goal_.move(world_)
+            return
 
-    state = _ensure(seekers, goals, world_)
-    _prepare(state)
-    _integrate_goals(state, world_)
+        state = _ensure(seekers, goals, world_)
+        _prepare(state)
+        _integrate_goals(state, world_)
 
 
 def resolve_collisions(bodies: typing.Sequence, world_) -> None:
@@ -727,26 +737,27 @@ def resolve_collisions(bodies: typing.Sequence, world_) -> None:
     if len(bodies) < 2:
         return
 
-    if np is None:
-        for i, phys1 in enumerate(bodies):
-            for phys2 in bodies[i + 1:]:
-                _collide(phys1, phys2, world_)
-        return
+    with physics_lock():
+        if np is None:
+            for i, phys1 in enumerate(bodies):
+                for phys2 in bodies[i + 1:]:
+                    _collide(phys1, phys2, world_)
+            return
 
-    state = _state
-    if (
-        state.bodies == bodies
-        and state.pos is not None
-        and state.width == world_.width
-        and state.height == world_.height
-    ):
-        # The bodies are already backed by the live physics arrays.
-        _resolve_collisions(state, world_)
-        return
+        state = _state
+        if (
+            state.bodies == bodies
+            and state.pos is not None
+            and state.width == world_.width
+            and state.height == world_.height
+        ):
+            # The bodies are already backed by the live physics arrays.
+            _resolve_collisions(state, world_)
+            return
 
-    px, py = _positions(bodies)
-    radii = np.array([body.radius for body in bodies], dtype=np.float64)
-    _detect_and_resolve(px, py, radii, bodies, world_)
+        px, py = _positions(bodies)
+        radii = np.array([body.radius for body in bodies], dtype=np.float64)
+        _detect_and_resolve(px, py, radii, bodies, world_)
 
 
 def score_goals(goals, camps, backend: str | None = None) -> list[tuple[int, typing.Any]]:
@@ -766,59 +777,60 @@ def score_goals(goals, camps, backend: str | None = None) -> list[tuple[int, typ
     if backend != "numpy" or np is None:
         return _score_goals_scalar(goals, camps)
 
-    state = _state
-    if state.goals is not None and state.goals == goals:
-        gx = state.pos[state.n_s:, 0]
-        gy = state.pos[state.n_s:, 1]
-    else:
-        gx, gy = _positions(goals)
+    with physics_lock():
+        state = _state
+        if state.goals is not None and state.goals == goals:
+            gx = state.pos[state.n_s:, 0]
+            gy = state.pos[state.n_s:, 1]
+        else:
+            gx, gy = _positions(goals)
 
-    cx, cy = _positions(camps)
-    widths = np.array([c.width for c in camps], dtype=np.float64)
-    heights = np.array([c.height for c in camps], dtype=np.float64)
+        cx, cy = _positions(camps)
+        widths = np.array([c.width for c in camps], dtype=np.float64)
+        heights = np.array([c.height for c in camps], dtype=np.float64)
 
-    # same test as Camp.contains: 2*|delta| < size (no torus wrapping)
-    inside = (
-        (2.0 * np.abs(cx[:, None] - gx[None, :]) < widths[:, None])
-        & (2.0 * np.abs(cy[:, None] - gy[None, :]) < heights[:, None])
-    )
+        # same test as Camp.contains: 2*|delta| < size (no torus wrapping)
+        inside = (
+            (2.0 * np.abs(cx[:, None] - gx[None, :]) < widths[:, None])
+            & (2.0 * np.abs(cy[:, None] - gy[None, :]) < heights[:, None])
+        )
 
-    contains_any = inside.any(axis=0)
-    first_camp = inside.argmax(axis=0)
-    overlapping = inside.sum(axis=0) > 1
+        contains_any = inside.any(axis=0)
+        first_camp = inside.argmax(axis=0)
+        overlapping = inside.sum(axis=0) > 1
 
-    scored = []
-    for goal_index in range(len(goals)):
-        goal = goals[goal_index]
+        scored = []
+        for goal_index in range(len(goals)):
+            goal = goals[goal_index]
 
-        # A goal that is already at or past its scoring time scores on the
-        # first non-containing camp too, because camp_tick() checks the counter
-        # even outside the camp.  Keep those goals on the exact scalar loop so
-        # the early-exit/order semantics match the Python backend.
-        if goal.time_owned >= goal.scoring_time:
-            for camp_ in camps:
+            # A goal that is already at or past its scoring time scores on the
+            # first non-containing camp too, because camp_tick() checks the counter
+            # even outside the camp.  Keep those goals on the exact scalar loop so
+            # the early-exit/order semantics match the Python backend.
+            if goal.time_owned >= goal.scoring_time:
+                for camp_ in camps:
+                    if goal.camp_tick(camp_):
+                        scored.append((goal_index, camp_))
+                        break
+                continue
+
+            if not contains_any[goal_index]:
+                continue
+
+            if overlapping[goal_index]:
+                # camps should not overlap (see World.generate_camps); be safe and
+                # keep the original "first scoring camp wins" order
+                candidates = np.flatnonzero(inside[:, goal_index]).tolist()
+            else:
+                candidates = [int(first_camp[goal_index])]
+
+            for camp_index in candidates:
+                camp_ = camps[camp_index]
                 if goal.camp_tick(camp_):
                     scored.append((goal_index, camp_))
                     break
-            continue
 
-        if not contains_any[goal_index]:
-            continue
-
-        if overlapping[goal_index]:
-            # camps should not overlap (see World.generate_camps); be safe and
-            # keep the original "first scoring camp wins" order
-            candidates = np.flatnonzero(inside[:, goal_index]).tolist()
-        else:
-            candidates = [int(first_camp[goal_index])]
-
-        for camp_index in candidates:
-            camp_ = camps[camp_index]
-            if goal.camp_tick(camp_):
-                scored.append((goal_index, camp_))
-                break
-
-    return scored
+        return scored
 
 
 def _score_goals_scalar(goals, camps) -> list[tuple[int, typing.Any]]:
@@ -846,7 +858,8 @@ def step(seekers, goals, world_) -> bool:
     if np is None or not _supports(seekers, goals):
         return False
 
-    move_seekers(seekers, world_)
-    update_goals(seekers, goals, world_)
-    resolve_collisions(seekers + goals, world_)
+    with physics_lock():
+        move_seekers(seekers, world_)
+        update_goals(seekers, goals, world_)
+        resolve_collisions(seekers + goals, world_)
     return True
