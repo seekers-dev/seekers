@@ -222,10 +222,12 @@ def _positions(items) -> tuple[np.ndarray, np.ndarray]:
 def _wrap(delta: np.ndarray, size: float) -> np.ndarray:
     """Vectorised minimal-image wrapping for one torus axis.
 
-    Equivalent to ``(delta + size/2) % size - size/2`` for ``|delta| < 1.5*size``
-    which covers every displacement that can occur during a tick.
+    Uses the same expression as ``World.torus_difference``:
+    ``(delta + size/2) % size - size/2``.  In particular, exact ties
+    (``delta == size/2`` and the nearest ULPs) map to ``-size/2``, not
+    ``+size/2``.
     """
-    return delta - np.rint(delta / size) * size
+    return (delta + size / 2) % size - size / 2
 
 
 def _ensure(seekers: list, goals: list | None, world_) -> _State:

@@ -164,12 +164,38 @@ class TestVectorisedPhysics(unittest.TestCase):
         world_ = world.World(768, 512)
         rng = np.random.default_rng(0)
 
-        for size in (world_.width, world_.height):
+        for size in (world_.width, world_.height, 10.3):
             delta = rng.uniform(-2 * size, 2 * size, 1000)
             expected = np.array([
                 ((d + size / 2) % size) - size / 2 for d in delta.tolist()
             ])
-            np.testing.assert_allclose(batch._wrap(delta, size), expected, atol=1e-9)
+            np.testing.assert_array_equal(batch._wrap(delta, size), expected)
+
+    def test_wrap_tie_matches_original_modulo_semantics(self):
+        """Exact half-period ties wrap like ``World.torus_difference``."""
+        for size in (768.0, 512.0, 10.3):
+            half = size / 2
+            values = []
+            for base in (half, -half, 3 * half, -3 * half):
+                values.append(base)
+                lower = base
+                upper = base
+                for _ in range(8):
+                    lower = np.nextafter(lower, -np.inf)
+                    upper = np.nextafter(upper, np.inf)
+                    values.extend((float(lower), float(upper)))
+
+            delta = np.array(values, dtype=np.float64)
+            expected = np.array([
+                ((d + size / 2) % size) - size / 2 for d in values
+            ])
+            actual = batch._wrap(delta, size)
+
+            np.testing.assert_array_equal(actual, expected)
+            # At an exact tie the wrap must pick the lower end (-size/2), not
+            # the upper one (+size/2) as round-to-nearest would.
+            self.assertEqual(actual[values.index(half)], -half)
+            self.assertEqual(actual[values.index(-half)], -half)
 
     def test_grid_broad_phase_is_superset_of_brute_force(self):
         """The grid must find every pair that is closer than the contact distance."""
