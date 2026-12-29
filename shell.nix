@@ -13,5 +13,6 @@ pkgs.mkShell {
     python312Packages.pygame
     python312Packages.grpcio
     python312Packages.protobuf
+    python312Packages.numpy
   ];
 }

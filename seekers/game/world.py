@@ -21,7 +21,9 @@ class World:
         self.width = width
         self.height = height
 
-    def normalize_position(self, pos: Vector):
+    def normalize_position(self, pos: Vector) -> None:
+        if not (math.isfinite(pos.x) and math.isfinite(pos.y)):
+            raise ValueError(f"Position must be finite, got ({pos.x!r}, {pos.y!r}).")
         pos.x -= math.floor(pos.x / self.width) * self.width
         pos.y -= math.floor(pos.y / self.height) * self.height
 

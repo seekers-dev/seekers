@@ -20,7 +20,9 @@ def vector_to_seekers(vector: Vector2DAPI) -> Vector:
 
 
 def vector_to_grpc(vector: Vector) -> Vector2DAPI:
-    return Vector2DAPI(x=vector.x, y=vector.y)
+    # VectorView.copy() snapshots both components under the physics lock.
+    snapshot = vector.copy()
+    return Vector2DAPI(x=snapshot.x, y=snapshot.y)
 
 
 def seeker_to_seekers(seeker: SeekerAPI, owner: Player, config: Config) -> SeekerAPI:

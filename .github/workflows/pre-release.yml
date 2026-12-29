@@ -24,7 +24,7 @@ jobs:
       - name: Set up Project
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt "numpy>=1.24"
           curl -Lo seekers-api.zip https://github.com/seekers-dev/seekers-api/releases/download/prerelease/seekers-api.zip
           unzip seekers-api.zip
 
@@ -63,7 +63,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt "numpy>=1.24"
           curl -Lo seekers-api.zip https://github.com/seekers-dev/seekers-api/releases/download/prerelease/seekers-api.zip
           Expand-Archive -Path "seekers-api.zip"
 
